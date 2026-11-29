@@ -1,0 +1,26 @@
+diff --git a/plugins/weread.koplugin/weread/ui/thought_popup.lua b/plugins/weread.koplugin/weread/ui/thought_popup.lua
+index f98c3f3bdcbc0bca96e95820f21259ee633b0881..6665c7825ef9e5d90aced0d4e80eb51d6e1e0890 100644
+--- a/plugins/weread.koplugin/weread/ui/thought_popup.lua
++++ b/plugins/weread.koplugin/weread/ui/thought_popup.lua
+@@ -19,11 +19,8 @@ same thought rebuilds nothing.
+ @module weread.ui.thought_popup
+ --]]
+ 
+-local FaceFactory = require("weread.ui.thought_popup.face_factory")
+ local UIManager = require("ui/uimanager")
+ 
+-FaceFactory:init()
+-
+ local M = {}
+ local _pool = {}  -- position ("bottom" | "center") -> pooled widget
+ 
+@@ -49,6 +46,9 @@ function M.show(opts)
+         error("thought popup: invalid pages")
+     end
+ 
++    -- Resolving document fonts starts CREngine. Only render requests need it.
++    require("weread.ui.thought_popup.face_factory"):init()
++
+     -- The widget stores the records under "items" (its field name); the
+     -- public contract uses "pages". Normalize once so the initial construction
+     -- and the pooled reopen below both receive the items.
