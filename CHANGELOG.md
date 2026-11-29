@@ -1,9 +1,6 @@
-## 6.6.3 - 2026-11-29
+## 6.7.0-beta.39
 
-- perf: speed up shelf, book opening and desktop navigation on Paperwhite 4
-- 书权益识别|评论左手模式|书城修复
-- Revert "fix(eink): 修复 KOReader 真机环境 E-Ink 章节包 zlib 解压 FFI 指针类型冲突"
-- 评论虚线修复
+- 觅阅设置首页加入「主页书架标签」，可以单独隐藏或恢复各来源、本地导入和最近。隐藏当前标签时，主页切换到仍显示的标签。
 
 ## 6.7.0-beta.38
 
