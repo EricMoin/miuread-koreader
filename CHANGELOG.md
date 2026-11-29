@@ -1,3 +1,10 @@
+## 6.6.3 - 2026-11-29
+
+- perf: speed up shelf, book opening and desktop navigation on Paperwhite 4
+- 书权益识别|评论左手模式|书城修复
+- Revert "fix(eink): 修复 KOReader 真机环境 E-Ink 章节包 zlib 解压 FFI 指针类型冲突"
+- 评论虚线修复
+
 ## 6.7.0-beta.38
 
 - 正文的公开评论复用阅读时取得的章节位置。旧文件缺少位置时按当前阅读权益补当前章，限时章节的位置随临时阅读缓存保存。
