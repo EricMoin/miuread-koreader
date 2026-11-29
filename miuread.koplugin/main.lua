@@ -58,7 +58,6 @@ local BookIntegrity=require("miuread.book_integrity")
 local EpubInstaller=require("miuread.epub_installer")
 local CacheCleanupTask=require("miuread.cache_cleanup_task")
 local BookDeleteService=require("miuread.book_delete_service")
-local BookLocalFilesDialog=require("miuread.book_local_files_dialog")
 local MemoryMode=require("miuread.memory_mode")
 local PerformanceMode=require("miuread.performance_mode")
 local RuntimePressure=require("miuread.runtime_pressure")
@@ -68,7 +67,6 @@ local PowerState=require("miuread.power_state")
 local SuspendWorkLease=require("miuread.suspend_work_lease")
 local PseudoLockscreen=require("miuread.pseudo_lockscreen")
 local Library=require("miuread.library")
-local ShelfView=require("miuread.shelf_view")
 -- Desktop-only UI modules are intentionally lazy. Reader mode should not parse
 -- or retain the full Home/shelf/browser/panel stack until one of those modules
 -- is actually used. The proxy preserves every existing `Module.method(...)`
@@ -88,6 +86,31 @@ function _G._miu_desktop_lazy(name,cold)
         return module[key]
     end })
 end
+-- FileManager loads MiuRead before it builds the desktop. Load feature menus
+-- and reader dialogs when used, and keep closing an unopened dialog cheap.
+local BookLocalFilesDialog=_G._miu_desktop_lazy("miuread.book_local_files_dialog")
+local ShelfView=_G._miu_desktop_lazy("miuread.shelf_view")
+local ScreenshotMode=_G._miu_desktop_lazy("miuread.screenshot_mode")
+local PluginMenuAdapter=_G._miu_desktop_lazy("miuread.plugin_menu_adapter")
+local PluginMenu=_G._miu_desktop_lazy("miuread.plugin_menu")
+local PluginSettings=_G._miu_desktop_lazy("miuread.plugin_settings")
+local ReaderTypographyDialog=_G._miu_desktop_lazy("miuread.reader_typography_dialog")
+local ActionSheet,ReaderListDialog,ReaderProgressDialog,ReaderSettingsDialog
+local ReaderControlCenter,ReaderTocDialog,ReaderFrontlightDialog,ReaderToolbar
+do
+    local unopened_dialog={close=function() end}
+    ActionSheet=_G._miu_desktop_lazy("miuread.action_sheet",unopened_dialog)
+    ReaderListDialog=_G._miu_desktop_lazy("miuread.reader_list_dialog",unopened_dialog)
+    ReaderProgressDialog=_G._miu_desktop_lazy("miuread.reader_progress_dialog",unopened_dialog)
+    ReaderSettingsDialog=_G._miu_desktop_lazy("miuread.reader_settings_dialog",unopened_dialog)
+    ReaderControlCenter=_G._miu_desktop_lazy("miuread.reader_control_center",unopened_dialog)
+    ReaderTocDialog=_G._miu_desktop_lazy("miuread.reader_toc_dialog",unopened_dialog)
+    ReaderFrontlightDialog=_G._miu_desktop_lazy("miuread.reader_frontlight_dialog",unopened_dialog)
+    ReaderToolbar=_G._miu_desktop_lazy("miuread.reader_toolbar",{
+        close=unopened_dialog.close,invalidate=function() return true end,
+        refreshFrontlight=function() return false end,refreshTypography=function() return false end,
+    })
+end
 local FullShelfView=_G._miu_desktop_lazy("miuread.full_shelf_view")
 local HomeView=_G._miu_desktop_lazy("miuread.home_view",{
     is_shown=function() return false end,current=function() return nil end,
@@ -98,9 +121,7 @@ local LocalBrowserView=_G._miu_desktop_lazy("miuread.local_browser_view")
 local HomeQuickPanel=_G._miu_desktop_lazy("miuread.home_quick_panel",{
     close=function() return false end,refreshFrontlight=function() return false end,
 })
-local ActionSheet=require("miuread.action_sheet")
 local TransientGuard=require("miuread.transient_guard")
-local ScreenshotMode=require("miuread.screenshot_mode")
 local GestureBridge=require("miuread.gesture_bridge")
 local Orientation=require("miuread.orientation_controller")
 local FrontlightController=require("miuread.frontlight_controller")
@@ -121,23 +142,12 @@ local Updater=require("miuread.updater")
 local Cookies=require("miuread.cookies")
 local Thoughts=require("miuread.thoughts")
 local ThoughtNativePopup=require("miuread.thought_native_popup")
-local ReaderToolbar=require("miuread.reader_toolbar")
-local ReaderListDialog=require("miuread.reader_list_dialog")
-local PluginMenuAdapter=require("miuread.plugin_menu_adapter")
 local MenuIcons=require("miuread.menu_icons")
-local ReaderProgressDialog=require("miuread.reader_progress_dialog")
-local ReaderSettingsDialog=require("miuread.reader_settings_dialog")
-local ReaderControlCenter=require("miuread.reader_control_center")
-local ReaderTypographyDialog=require("miuread.reader_typography_dialog")
-local ReaderTocDialog=require("miuread.reader_toc_dialog")
-local ReaderFrontlightDialog=require("miuread.reader_frontlight_dialog")
 local DataMigration=require("miuread.data_migration")
 local DownloadDatabase=require("miuread.download_database")
 local StatusToast=require("miuread.status_toast")
 local BookExcerptDialog=require("miuread.book_excerpt_dialog")
 local ReaderTransitionGuard=require("miuread.reader_transition_guard")
-local PluginMenu=require("miuread.plugin_menu")
-local PluginSettings=require("miuread.plugin_settings")
 local Actions=require("miuread.actions")
 local function gesture_aware_class(base, attributes)
     if attributes and attributes._miuread_modal_surface then
@@ -1250,10 +1260,20 @@ function Plugin:init()
         -- Mode guidance is never a startup gate. Reveal the selected runtime
         -- surface first, then show guidance only when a fresh install or an
         -- explicit user-requested mode switch armed it.
+        local intro_needed=self:_mode_intro_needed()
         if self:_home_enabled() and not HOME_SESSION_SUPPRESSED then
-            self:_schedule_home_startup(.65)
+            -- FileManager finishes registering plugins before the event loop runs.
+            -- Ordinary desktop launches can reveal Home on that first turn.
+            local delay=(intro_needed or self._update_boot_state~=nil) and .65 or 0
+            if delay==0 and self.ui and self.ui.file_chooser==nil
+                and type(self.ui.setupLayout)=="function" then
+                -- At this point FileManager is registering plugins. Its first
+                -- native cover grid may be hidden by our full-screen desktop.
+                self.ui._miuread_defer_initial_covers=true
+            end
+            self:_schedule_home_startup(delay)
         end
-        if self:_mode_intro_needed() then
+        if intro_needed then
             self:_schedule_mode_intro_after_surface(.85)
         end
     end
@@ -2813,10 +2833,7 @@ end
 function Plugin:load_shelf(cb,force_remote,section)
     section=section=="generated" and "generated" or "account"
     local cached_books,cached_mp,cached_updated=self.library:cached()
-    local library_snapshot=self.store:library()
-    local local_books,local_mp=self.library:local_books(library_snapshot,self.store:get("sessions",{}))
     local cached_count=#cached_books+#cached_mp
-    local local_count=#local_books+#local_mp
     local cache_age=math.max(0,os.time()-(tonumber(cached_updated) or 0))
     local background_available=self.shelf_async and self.shelf_async:available()
 
@@ -2833,7 +2850,8 @@ function Plugin:load_shelf(cb,force_remote,section)
             end
             return
         end
-        if local_count>0 then
+        local local_books,local_mp=self.library:local_books(self.store:library(),self.store:get("sessions",{}))
+        if #local_books+#local_mp>0 then
             if section=="account" and self:logged_in() then
                 self:toast("正在加载账号书架…",2)
                 self:_refresh_shelf_async(function(books,mp,err)
@@ -3215,13 +3233,13 @@ function Plugin:show_shelf_search_dialog(mp_mode,source_rows,section)
                 if q=="" then return end
                 local results=self.library:search(source_rows,q)
                 if #results==0 then self:info("没有找到相关书籍") return end
-                self:_prepare_shelf_rows(results)
                 local prefs=self.store:preferences()
                 local show_covers=self:_shelf_covers_enabled(prefs)
                 if show_covers then self:_begin_cover_guard("shelf_search_open") end
                 local ok,view=pcall(ShelfView.show,{
                     title=(section=="generated" and "已生成书籍 · " or "账号书架 · ").."搜索 “"..q.."” · "..tostring(#results).."本",
                     books=results,
+                    prepare_books=function(books) self:_prepare_shelf_rows(books) end,
                     show_actions=false,
                     show_tabs=false,
                     show_covers=show_covers,
@@ -3239,6 +3257,7 @@ function Plugin:show_shelf_search_dialog(mp_mode,source_rows,section)
                 if ok and view then return end
                 self:_clear_cover_guard()
                 logger.warn("[MiuRead][ShelfSearch] custom view unavailable",tostring(view))
+                self:_prepare_shelf_rows(results)
                 local items={}
                 for _,book in ipairs(results) do
                     local b=book
@@ -3695,7 +3714,6 @@ function Plugin:show_shelf(mp_mode,force_remote,section)
         local remote_known=remote_error==nil and (self:logged_in() or (#remote_books+#remote_mp)>0)
         local all_rows=self:_shelf_rows(section,mp_mode,remote_books,remote_mp,remote_known)
         local rows=self.library:sort_filter(all_rows,{section=section})
-        self:_prepare_shelf_rows(rows)
         local show_covers=self:_shelf_covers_enabled(self.store:preferences())
         local title=section=="generated" and "已生成书籍" or (mp_mode and "公众号" or "账号书架")
         if remote_error and #rows>0 then self:toast(remote_error,3) end
@@ -3728,6 +3746,7 @@ function Plugin:show_shelf(mp_mode,force_remote,section)
         local ok,view=pcall(ShelfView.show,{
             title="微信书架 · "..(section=="generated" and "已生成" or "书籍").." · "..tostring(#rows).."本",
             books=rows,selected_tab=section=="generated" and "generated" or "books",
+            prepare_books=function(books) self:_prepare_shelf_rows(books) end,
             tabs=self:_shelf_tabs(section=="generated" and "generated" or "books"),
             show_covers=show_covers,
             on_search=function() self:show_shelf_search_dialog(mp_mode,all_rows,section) end,
@@ -3745,6 +3764,7 @@ function Plugin:show_shelf(mp_mode,force_remote,section)
         if ok and view then self._shelf_view=view; return end
         self:_clear_cover_guard()
         logger.warn("[MiuRead][Shelf] custom view unavailable",tostring(view))
+        self:_prepare_shelf_rows(rows)
         local items={
             {text=(section=="account" and "✓ " or "").."书籍",callback=open_account},
             {text="公众号",callback=function() self:_reopen_shelf(true,"account") end},
@@ -5463,13 +5483,15 @@ function Plugin:_home_refresh_remote(force,user_requested)
         logger.info("[MiuRead][HomeShelf] auto refresh skipped","reason=no_subprocess")
         return false
     end
-    local _,_,updated_at=self.library:cached()
     local now=os.time()
-    local age=math.max(0,now-(tonumber(updated_at) or 0))
-    local shelf_ttl=self:_lightweight_enabled()
-        and (tonumber(Config.LIGHTWEIGHT_HOME_REMOTE_TTL) or 30*60)
-        or HOME_SHELF_REFRESH_TTL
     if force~=true then
+        -- The freshness check needs only the timestamp, even on a filtered shelf.
+        local cache=self.store:get("shelf_cache",{})
+        local updated_at=type(cache)=="table" and tonumber(cache.updated_at) or 0
+        local age=math.max(0,now-updated_at)
+        local shelf_ttl=self:_lightweight_enabled()
+            and (tonumber(Config.LIGHTWEIGHT_HOME_REMOTE_TTL) or 30*60)
+            or HOME_SHELF_REFRESH_TTL
         if age<shelf_ttl then return false end
         if now-(tonumber(self._home_remote_auto_attempt_at) or 0)<HOME_REMOTE_AUTO_RETRY then return false end
     end
@@ -8198,7 +8220,7 @@ function Plugin:_home_local_shelf_mode(home)
     return home.local_shelf_mode=="folders" and "folders" or "books"
 end
 
-function Plugin:_home_local_rows(home)
+function Plugin:_home_local_rows(home,all_books_only)
     -- “全部书籍” always reads the root snapshot. Folder mode may point at a
     -- child directory, but remains on the Home shelf and consumes that child's
     -- cached snapshot instead of opening a second full-screen browser.
@@ -8213,6 +8235,8 @@ function Plugin:_home_local_rows(home)
         path=root,root=root,scanned_at=0,folders={},books={},direct_books={},
     }
     local _,all_books=self:_local_browser_decorate(root_snapshot,root,false)
+    -- The unified shelf needs the recursive book list, not folder counts.
+    if all_books_only then return all_books or {},root_snapshot end
     local mode=self:_home_local_shelf_mode(home)
     if mode~="folders" then
         local root_folders,root_direct_books=self:_local_browser_decorate(root_snapshot,root,true)
@@ -8946,8 +8970,8 @@ function Plugin:_home_prepare_cloud_page(section,rows,page)
     return prepared
 end
 
-function Plugin:_home_miuread_rows()
-    local remote_books,remote_mp=self.library:cached()
+function Plugin:_home_miuread_rows(remote_books)
+    if remote_books==nil then remote_books=self.library:cached() end
     remote_books=type(remote_books)=="table" and remote_books or {}
     local remote_by_id={}
     for _,book in ipairs(remote_books) do
@@ -9210,12 +9234,11 @@ function Plugin:_home_authoritative_recent_candidate(...)
     local matched
     for index=1,select("#",...) do
         local rows=select(index,...)
+        if type(rows)=="function" then rows=rows(self) end
         for _,row in ipairs(type(rows)=="table" and rows or {}) do
             if not (row.local_folder==true or row.kind=="folder") then
-                local row_id=tostring(row.bookId or row.book_id or "")
-                local row_file=LocalLibrary.normalize(row.file or "")
-                if (target_id~="" and row_id==target_id)
-                    or (target_id=="" and target_file~="" and row_file==target_file) then
+                if (target_id~="" and tostring(row.bookId or row.book_id or "")==target_id)
+                    or (target_id=="" and target_file~="" and LocalLibrary.normalize(row.file or "")==target_file) then
                     matched=row
                     break
                 end
@@ -9422,7 +9445,6 @@ function Plugin:_home_variant_download_context(book_id,annotations,state,repairs
     if annotations then context.installed=self:_variant_exists(book_id,kind) end
 
     state=type(state)=="table" and state or self:_download_state()
-    repairs=type(repairs)=="table" and repairs or (BookIntegrity.partial_repairs(self.store,book_id) or {})
     local same_book=tostring(state.book_id or state.bookId or "")==book_id
     local status=tostring(state.status or "")
     if same_book and (status=="active" or status=="failed" or status=="interrupted" or status=="annotation_pending") then
@@ -9444,6 +9466,9 @@ function Plugin:_home_variant_download_context(book_id,annotations,state,repairs
         end
     end
 
+    -- Installed copies and current tasks both take precedence over repairs.
+    if context.installed or context.task then return context end
+    repairs=type(repairs)=="table" and repairs or (BookIntegrity.partial_repairs(self.store,book_id) or {})
     -- A .miuread-partial-* directory is not automatically an unfinished
     -- download. Notes downloads intentionally keep a completed cache for later
     -- reuse. BookIntegrity.partial_repairs() only returns caches that still have
@@ -10517,24 +10542,14 @@ function Plugin:_home_hold_book(book,anchor,primary_only)
     local record,_,visited
     if id~="" then record,_,visited=self:_home_resume_record(id) end
     local pdf=require("miuread.eink_pdf").is_book(target) or (record and record.document_format=="pdf")
-    local local_summary=id~="" and self.book_delete_service:summary(id) or {has_local=false,chapter_count=0}
     local available=record and record.file and U.file_exists(record.file)
-    local actions={}
-
-    if available then
-        actions[#actions+1]={icon="book",label=visited and "继续阅读" or "阅读",detail="打开本机内容",
-            callback=function() self:_home_open_book(target,nil,nil,true) end}
-    end
+    local actions={{icon="book",label=visited and "继续阅读" or "阅读",detail=available and "打开本机内容" or nil,
+        callback=function() self:_home_open_book(target,nil,nil,true) end}}
 
     -- Main actions follow local availability. Keep an explicit separate
     -- notes edition within More, never overwrite the clean EPUB silently.
     local download_state=self:_download_state()
-    local repairs=id~="" and (BookIntegrity.partial_repairs(self.store,id) or {}) or {}
-    local clean_context=self:_home_variant_download_context(id,false,download_state,repairs)
-    local notes_context=self:_home_variant_download_context(id,true,download_state,repairs)
-    if not available then
-        actions[#actions+1]={icon="book",label=visited and "继续阅读" or "阅读",callback=function() self:_home_open_book(target,nil,nil,true) end}
-    end
+    local clean_context=self:_home_variant_download_context(id,false,download_state)
     if unified_source=="weread" and not Protocol.is_mp(id) and not pdf then
         actions[#actions+1]={icon="toc",label="目录",callback=function() self:_open_eink_book_online(target,false,true) end}
     end
@@ -10543,51 +10558,76 @@ function Plugin:_home_hold_book(book,anchor,primary_only)
     elseif clean_context.task and clean_context.task.status=="active" then download_action.label="查看下载进度" end
     actions[#actions+1]=download_action
 
-    local same_download=tostring(download_state.book_id or download_state.bookId or "")==id
-    local task_options=same_download and self:_home_download_task_options(download_state) or nil
-    local chapter_task=same_download and task_options and task_options.read_online~=true and task_options.prefetch~=true
-        and (task_options.chapter_uid or task_options.range_start_index or task_options.range_end_index)~=nil
-    local downloaded_chapters=tonumber(local_summary.downloaded_chapter_count or local_summary.chapter_count) or 0
-    local chapter_label="按章节下载"
-    local chapter_detail="选择单章、连续章节或指定范围"
-    local chapter_callback=function() self:chapters(target) end
-    if chapter_task and tostring(download_state.status or "")=="active" then
-        chapter_label="按章节下载（下载中 "..tostring(self:_download_percent(download_state)).."%）"
-        chapter_detail="点击查看当前章节下载任务"
-        chapter_callback=function() self:show_downloads() end
-    elseif downloaded_chapters>0 then
-        chapter_label="按章节下载（已下载 "..tostring(downloaded_chapters).." 章）"
+    local details={icon="i",label="书籍详情",detail="简介、作者与出版信息",callback=function() self:book_details(target) end}
+    if not primary_only then actions[#actions+1]=details end
+    local can_group=unified_source=="weread" and not Protocol.is_mp(id)
+    local shelf_action=not primary_only and can_group and require("miuread.bookstore").shelf_action(self,target)
+    local function shelf_row(action)
+        return {icon="library",label=action.text,detail="同步微信书架，保留本机文件",callback=action.callback}
     end
-    local chapter_action={icon="▤",label=chapter_label,detail=chapter_detail,callback=chapter_callback}
-    local more_actions={}
-    if not pdf then
-        more_actions[#more_actions+1]=chapter_action
+    if shelf_action and (not shelf_action.present or shelf_action.pending) then
+        table.insert(actions,2,shelf_row(shelf_action))
     end
-    if not pdf then more_actions[#more_actions+1]=self:_home_variant_download_action(target,true,notes_context) end
-    local details=primary_only and more_actions or actions
-    if not clean_context.installed and (available or #(local_summary.variants or {})>0 or downloaded_chapters>0) then
-        more_actions[#more_actions+1]={icon="▤",label="本机文件",detail="查看或删除本机副本",callback=function()
-            BookLocalFilesDialog.open_generated(self,id)
-        end}
+
+    -- Counting the local editions stats every downloaded chapter on disk.
+    -- Normal reading doesn't need that inventory. Read it only for a missing
+    -- subtitle or when the user opens the download management actions.
+    local local_summary,downloaded_chapters
+    local function read_summary()
+        if local_summary then return end
+        local_summary=id~="" and self.book_delete_service:summary(id) or {}
+        downloaded_chapters=tonumber(local_summary.downloaded_chapter_count or local_summary.chapter_count) or 0
     end
-    details[#details+1]={icon="i",label="书籍详情",detail="简介、作者与出版信息",callback=function() self:book_details(target) end}
-    if unified_source=="weread" and not Protocol.is_mp(id) then
-        more_actions[#more_actions+1]={icon="library",label="移动到分组",callback=function()
-            self:_move_weread_book_to_group(target)
-        end}
-        local shelf_action=require("miuread.bookstore").shelf_action(self,target)
-        if shelf_action then
-            local collection=(shelf_action.present and not shelf_action.pending) and more_actions or details
-            local row={icon="library",label=shelf_action.text,
-                detail="同步微信书架，保留本机文件",callback=shelf_action.callback}
-            if collection==actions then table.insert(collection,2,row) else collection[#collection+1]=row end
+    local subtitle=tostring(target.author or "")
+    if U.trim(subtitle)=="" then
+        if clean_context.installed then
+            subtitle="整本已下载"
+        else
+            read_summary()
+            subtitle=downloaded_chapters>0 and "已下载部分章节" or nil
         end
     end
-    local finished_action=self:_finished_status_action(target)
-    if finished_action then
-        more_actions[#more_actions+1]={icon="✓",label=finished_action.text,detail=finished_action.post_text,callback=finished_action.callback}
-    end
     actions[#actions+1]={icon="⚙",label="更多",detail=pdf and "书籍详情与阅读状态" or "书籍详情、带评论下载与阅读状态",callback=function()
+        read_summary()
+        local more_actions={}
+        if not pdf then
+            local state=self:_download_state()
+            local same_download=tostring(state.book_id or state.bookId or "")==id
+            local options=same_download and self:_home_download_task_options(state)
+            local chapter_task=options and options.read_online~=true and options.prefetch~=true
+                and (options.chapter_uid or options.range_start_index or options.range_end_index)~=nil
+            local chapter_action={icon="▤",label="按章节下载",detail="选择单章、连续章节或指定范围",
+                callback=function() self:chapters(target) end}
+            if chapter_task and state.status=="active" then
+                chapter_action.label="按章节下载（下载中 "..tostring(self:_download_percent(state)).."%）"
+                chapter_action.detail="点击查看当前章节下载任务"
+                chapter_action.callback=function() self:show_downloads() end
+            elseif downloaded_chapters>0 then
+                chapter_action.label="按章节下载（已下载 "..tostring(downloaded_chapters).." 章）"
+            end
+            more_actions[#more_actions+1]=chapter_action
+            more_actions[#more_actions+1]=self:_home_variant_download_action(target,true)
+        end
+        if not clean_context.installed and (available or #(local_summary.variants or {})>0 or downloaded_chapters>0) then
+            more_actions[#more_actions+1]={icon="▤",label="本机文件",detail="查看或删除本机副本",callback=function()
+                BookLocalFilesDialog.open_generated(self,id)
+            end}
+        end
+        if primary_only then more_actions[#more_actions+1]=details end
+        if can_group then
+            more_actions[#more_actions+1]={icon="library",label="移动到分组",callback=function()
+                self:_move_weread_book_to_group(target)
+            end}
+            local action=shelf_action
+            if primary_only then action=require("miuread.bookstore").shelf_action(self,target) end
+            if action and (primary_only or (action.present and not action.pending)) then
+                more_actions[#more_actions+1]=shelf_row(action)
+            end
+        end
+        local finished_action=self:_finished_status_action(target)
+        if finished_action then
+            more_actions[#more_actions+1]={icon="✓",label=finished_action.text,detail=finished_action.post_text,callback=finished_action.callback}
+        end
         ActionSheet.show{anchor=anchor,preferred_direction="above",width_ratio=.72,
             title="更多操作 · "..tostring(target.title or "书籍"),
             actions=more_actions,wide_last=(#more_actions%2==1)}
@@ -10597,8 +10637,7 @@ function Plugin:_home_hold_book(book,anchor,primary_only)
         preferred_direction="above",
         width_ratio=.72,
         title=tostring(target.title or "书籍"),
-        subtitle=U.trim(tostring(target.author or ""))~="" and tostring(target.author)
-            or (clean_context.installed and "整本已下载" or (downloaded_chapters>0 and "已下载部分章节" or nil)),
+        subtitle=subtitle,
         actions=actions,wide_last=(#actions%2==1),
     }
     return true
@@ -19883,6 +19922,13 @@ function Plugin:_finish_page_transition(delay,reason)
         end
         return false
     end
+    local reason_text=tostring(reason or "surface ready")
+    local reader_ready_ms
+    if transition_kind=="opening_reader" and transition_started>0
+        and reason_text:find("reader first page",1,true) then
+        -- ReaderReady precedes the timer that allows background work to resume.
+        reader_ready_ms=math.floor((monotonic_wall_time()-transition_started)*1000+.5)
+    end
     local task
     task=function()
         if self._page_transition_release_task~=task
@@ -19898,13 +19944,12 @@ function Plugin:_finish_page_transition(delay,reason)
                 self.download_task:resume("page_transition")
             end
         end
-        local reason_text=tostring(reason or "surface ready")
         logger.info("[MiuRead][Transition] complete",reason_text,
             "generation=",tostring(generation))
-        if transition_kind=="opening_reader" and transition_started>0
-            and reason_text:find("reader first page",1,true) then
+        if reader_ready_ms then
             local elapsed_ms=math.floor((monotonic_wall_time()-transition_started)*1000+.5)
-            logger.info("[MiuRead][Perf] interaction","kind=reader_open","elapsed_ms=",tostring(elapsed_ms))
+            logger.info("[MiuRead][Perf] interaction","kind=reader_open","elapsed_ms=",tostring(elapsed_ms),
+                "reader_ready_ms=",tostring(reader_ready_ms))
             self:_record_performance("reader_open",elapsed_ms)
             if self._performance_prompt_pending then self:_schedule_performance_prompt(1.2) end
         end
@@ -20045,10 +20090,13 @@ function Plugin:_close_home_for_reader(reason)
         logger.info("[MiuRead][DesktopPerf] desktop freeze","reason=",tostring(reason or "reader active"))
         self:_home_stop_background(reason or "reader active",{defer_home_preferences=true})
         self:_close_miuread_transients()
-        if HomeView.is_shown() then
+        -- FileManager and ReaderUI each freeze their own work, but share one shell.
+        -- is_parked() also prunes stale widgets before current() returns the shell.
+        local parked=HomeView.is_parked()
+        self._home_view=HomeView.current()
+        if self._home_view and not parked then
             local before=RuntimePressure.memory_snapshot(true)
             HomeView.park()
-            self._home_view=HomeView.current()
             collectgarbage("step",96)
             local after=RuntimePressure.memory_snapshot(true)
             logger.info("[MiuRead][Home] parked light below reader",tostring(reason or "reader active"),
@@ -20228,12 +20276,10 @@ end
 
 function Plugin:_home_apply_recent_snapshot_to_home(reason)
     if not HomeView.is_shown() then return false end
-    -- beta.10 no longer keeps account/generated/mp as parallel Home sections.
-    -- Resolve the durable recent-read identity against the unified index plus
-    -- KOReader's current local history instead of the retired section tables.
+    -- Reload KOReader history only when the parked library cannot identify the book.
     local unified=type(self._home_unified_all)=="table" and self._home_unified_all or {}
     local candidate,state=self:_home_authoritative_recent_candidate(
-        unified,self:_home_recent_local_rows(16))
+        unified,self._home_recent_local_rows)
     if not candidate then return false end
     local hero=self:_home_prepare_hero_book(candidate)
     if not hero then return false end
@@ -20357,15 +20403,12 @@ function Plugin:_show_miuread_home_now(force_scan,from_refresh,quiet,refresh_kin
     if force_scan==true then self:_home_reset_local_metadata() end
     self:_schedule_online_cache_cleanup()
     local home,home_preferences=self:_home_preferences()
-    local miuread_rows=self:_home_miuread_rows()
-    local unified_local_home=U.copy(home)
-    unified_local_home.local_shelf_mode="books"
-    unified_local_home.local_shelf_show_books=true
-    local local_rows,_,local_counts=self:_home_local_rows(unified_local_home)
-    local recent_local_rows=self:_home_recent_local_rows(32)
     local cached_books,cached_mp=self.library:cached()
     cached_books=type(cached_books)=="table" and cached_books or {}
     cached_mp=type(cached_mp)=="table" and cached_mp or {}
+    local miuread_rows=self:_home_miuread_rows(cached_books)
+    local local_rows=self:_home_local_rows(home,true)
+    local recent_local_rows=self:_home_recent_local_rows(32)
 
     -- Cloud sections stay as a lightweight cached index. The Home screen no
     -- longer scans local variants or validates every cached cover up front.
@@ -21704,8 +21747,11 @@ function Plugin:_preferred_record(book_id)
         if not U.file_exists(last) then return nil end
     end
     local function consider(record)
+        if type(record)~="table" then return end
+        local matches_last=tostring(record.file)==last or tostring(record.original_file or "")==last
+        if fallback and not matches_last then return end
         if not require("miuread.online_cache").reusable(record) then return end
-        if tostring(record.file)==last or tostring(record.original_file or "")==last then fallback=record; return true end
+        if matches_last then fallback=record; return true end
         if not fallback then fallback=record end
     end
     for _,kind in ipairs({"clean","range_clean","preview_clean","notes","range_notes","preview_notes"}) do
@@ -22034,7 +22080,6 @@ function Plugin:book_menu(b,back_callback)
     end
     local clean_context=self:_home_variant_download_context(b.bookId,false)
     local clean_action=self:_home_variant_download_action(b,false,clean_context)
-    local more={}
     local download={text=clean_context.installed and "本机文件" or clean_action.label,
         icon_key=clean_action.icon,callback=clean_action.callback}
     if clean_context.task and clean_context.task.status=="active" and not clean_context.installed then
@@ -22044,7 +22089,8 @@ function Plugin:book_menu(b,back_callback)
         self:book_details(b,function() self:book_menu(b,back_callback) end)
     end}
     local storefront=require("miuread.bookstore")
-    local shelf=not Protocol.is_mp(b.bookId) and storefront.shelf_action(self,b,function()
+    local is_mp=Protocol.is_mp(b.bookId)
+    local shelf=not is_mp and storefront.shelf_action(self,b,function()
         self:book_menu(b,back_callback)
     end)
     if shelf and (not shelf.present or shelf.pending) then
@@ -22056,37 +22102,45 @@ function Plugin:book_menu(b,back_callback)
             if not require("miuread.eink_pdf").is_book(b) then
                 items[#items+1]={text="目录",callback=function() self:_open_eink_book_online(b,false,true) end}
             end
-            more[#more+1]=shelf
         end
         items[#items+1]=download
         items[#items+1]=details
     end
-    if not require("miuread.eink_pdf").is_book(b) and not (preferred and preferred.document_format=="pdf") then
-        more[#more+1]={text="按章节下载",callback=function() self:chapters(b) end}
-        local notes_action=self:_home_variant_download_action(b,true)
-        more[#more+1]={text=notes_action.label,icon_key=notes_action.icon,callback=notes_action.callback}
+    if shelf and shelf.present and back_callback then
+        table.insert(items,2,{text="已加入书架",enabled=false,readonly_label=true})
     end
-    if shelf and shelf.present then
-        more[#more+1]={text="移动到分组",callback=function() self:_move_weread_book_to_group(b) end}
-    end
-    if self:_has_range_variant(b.bookId) then
-        more[#more+1]={text="扩展已有章节",sub_item_table_func=function() return self:range_extend_menu(b) end}
-    end
-    local local_summary=self.book_delete_service:summary(tostring(b.bookId))
-    if local_summary.has_local==true and not clean_context.installed then
-        more[#more+1]={text="本机文件",callback=function() BookLocalFilesDialog.open_generated(self,tostring(b.bookId)) end}
-    end
-    if not Protocol.is_mp(b.bookId) then
-        if shelf and shelf.present and back_callback then
-            table.insert(items,2,{text="已加入书架",enabled=false,readonly_label=true})
+    local function more_items()
+        local more={}
+        if shelf and shelf.present and not shelf.pending then more[#more+1]=shelf end
+        if not require("miuread.eink_pdf").is_book(b) and not (preferred and preferred.document_format=="pdf") then
+            more[#more+1]={text="按章节下载",callback=function() self:chapters(b) end}
+            local notes_action=self:_home_variant_download_action(b,true)
+            more[#more+1]={text=notes_action.label,icon_key=notes_action.icon,callback=notes_action.callback}
         end
-        more[#more+1]={text="相似推荐",callback=function()
-            storefront.similar(self,b,function() self:book_menu(b,back_callback) end)
-        end}
+        if shelf and shelf.present then
+            more[#more+1]={text="移动到分组",callback=function() self:_move_weread_book_to_group(b) end}
+        end
+        if self:_has_range_variant(b.bookId) then
+            more[#more+1]={text="扩展已有章节",sub_item_table_func=function() return self:range_extend_menu(b) end}
+        end
+        if not clean_context.installed and self.book_delete_service:summary(tostring(b.bookId)).has_local==true then
+            more[#more+1]={text="本机文件",callback=function() BookLocalFilesDialog.open_generated(self,tostring(b.bookId)) end}
+        end
+        if not is_mp then
+            more[#more+1]={text="相似推荐",callback=function()
+                storefront.similar(self,b,function() self:book_menu(b,back_callback) end)
+            end}
+        end
+        local finished_action=self:_finished_status_action(b)
+        if finished_action then more[#more+1]=finished_action end
+        return more
     end
-    local finished_action=self:_finished_status_action(b)
-    if finished_action then more[#more+1]=finished_action end
-    if #more>0 then items[#items+1]={text="更多",sub_item_table_func=function() return more end} end
+    if not is_mp then
+        items[#items+1]={text="更多",sub_item_table_func=more_items}
+    else
+        local more=more_items()
+        if #more>0 then items[#items+1]={text="更多",sub_item_table_func=function() return more end} end
+    end
     if back_callback then return self:_show_miuread_menu(b.title,items,{on_back=back_callback}) end
     return self:list(b.title,items)
 end
@@ -22370,8 +22424,9 @@ function Plugin:_update_open_shelf_download_status(book_id,status)
     end
     local changed=false
     if view and not view._miu_closed and type(view.item_table)=="table" then
-        for _,entry in ipairs(view.item_table) do
+        for index,entry in ipairs(view.item_table) do
             if tostring(entry.book_id or "")==book_id and entry.book then
+                if entry.needs_prepare then view:prepareBookItems(index,index) end
                 update(entry.book)
                 if entry.status~=entry.book.status_text then
                     entry.status=entry.book.status_text
