@@ -85,10 +85,13 @@ function M.inflate(input, size)
         local buffer = ffi.new("unsigned char[?]", math.max(1, expected))
         stream[0].next_in = data; stream[0].avail_in = #data
         stream[0].next_out = buffer; stream[0].avail_out = math.max(1, expected)
-        if lib.inflateInit2_(stream, -15, lib.zlibVersion(), ffi.sizeof(stream[0])) ~= 0 then error("E-Ink ZIP 解压初始化失败") end
-        local status = lib.inflate(stream, 4)
+        -- Cast to void* so LuaJIT accepts the struct even when KOReader's
+        -- ffi/zlib has already bound inflateInit2_/inflate/inflateEnd to z_stream*.
+        local stream_ptr = ffi.cast("void *", stream)
+        if lib.inflateInit2_(stream_ptr, -15, lib.zlibVersion(), ffi.sizeof(stream[0])) ~= 0 then error("E-Ink ZIP 解压初始化失败") end
+        local status = lib.inflate(stream_ptr, 4)
         local actual, consumed = tonumber(stream[0].total_out), tonumber(stream[0].total_in)
-        lib.inflateEnd(stream)
+        lib.inflateEnd(stream_ptr)
         if status ~= 1 or actual ~= expected or consumed ~= #data then error("E-Ink ZIP 解压校验失败") end
         return ffi.string(buffer, actual)
     end
