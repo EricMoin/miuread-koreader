@@ -5866,32 +5866,60 @@ function Plugin:_home_visible_section_keys(sections,home)
     return keys
 end
 
-function Plugin:_home_build_tabs(active)
-    local tabs={}
-    local labels=UnifiedLibrary.source_labels()
-    for _,section in ipairs(self._home_visible_keys or HOME_SECTION_ORDER) do
-        local tab_section=section
-        if tab_section=="shelf" then
-            local selected=self:_home_library_filter_state("shelf").source
-            for _,source in ipairs(self:_home_library_source_keys("shelf")) do
-                local choice=source
-                tabs[#tabs+1]={
-                    title=labels[choice] or choice,selected=active=="shelf" and selected==choice,
-                    on_tap=function()
-                        if self:_home_library_filter_state("shelf").source==choice then
-                            self:_set_home_section("shelf")
-                        else
-                            self:_home_set_library_filter("shelf","source",choice,true)
-                        end
-                    end,
-                }
-            end
-        else
-            tabs[#tabs+1]={
-                title=tab_section=="device" and "本地导入" or "最近",
-                selected=active==tab_section,on_tap=function() self:_set_home_section(tab_section) end,
-            }
+function Plugin:_home_tab_choices(home,include_hidden)
+    local hidden=type(home.hidden_shelf_tabs)=="table" and home.hidden_shelf_tabs or {}
+    local choices={}
+    local function add(key,section,title)
+        if include_hidden or hidden[key]~=true then
+            choices[#choices+1]={key=key,section=section,title=title}
         end
+    end
+    local labels=UnifiedLibrary.source_labels()
+    for _,source in ipairs(self:_home_library_source_keys("shelf")) do
+        add(source,"shelf",labels[source] or source)
+    end
+    add("local","device","本地导入")
+    add("recent","recent","最近")
+    return choices
+end
+
+function Plugin:_home_reconcile_tab(home)
+    local shelf=home.library_filters.shelf
+    local choices=self:_home_tab_choices(home)
+    local restored=#choices==0
+    if restored then
+        -- An optional source can disappear outside settings.
+        home.hidden_shelf_tabs=home.hidden_shelf_tabs or {}
+        home.hidden_shelf_tabs["local"]=nil
+        choices=self:_home_tab_choices(home)
+    end
+    for _,tab in ipairs(choices) do
+        if tab.section==home.active_section and (tab.section~="shelf" or tab.key==shelf.source) then return restored end
+    end
+    local tab=choices[1]
+    home.active_section=tab.section
+    if tab.section=="shelf" and shelf.source~=tab.key then
+        self:_home_select_shelf_source(home,shelf,tab.key)
+        home.page_by_section=home.page_by_section or {}
+        home.page_by_section.shelf=1
+    end
+    return true
+end
+
+function Plugin:_home_build_tabs(active,home)
+    local tabs={}
+    home=home or self:_home_preferences()
+    local selected=home.library_filters.shelf.source
+    for _,tab in ipairs(self:_home_tab_choices(home)) do
+        local section,key=tab.section,tab.key
+        tabs[#tabs+1]={title=tab.title,selected=active==section and (section~="shelf" or selected==key),
+            on_tap=function()
+                if section=="shelf" and self:_home_library_filter_state("shelf").source~=key then
+                    self:_home_set_library_filter("shelf","source",key,true)
+                else
+                    self:_set_home_section(section)
+                end
+            end}
     end
     return tabs
 end
@@ -6018,7 +6046,7 @@ function Plugin:_home_apply_section(section)
     local empty_action,open_empty=self:_home_empty_source_action(section)
     local started=os.clock()
     local updated=HomeView.update_section{
-        tabs=self:_home_build_tabs(section),
+        tabs=self:_home_build_tabs(section,home),
         shelf_subtabs={},
         shelf_title=self:_home_unified_section_title(section),
         shelf_books=preview,
@@ -6658,6 +6686,30 @@ function Plugin:home_layout_settings_menu()
             self:_set_home_layout("compact")
         end},
     }
+end
+
+function Plugin:home_shelf_tabs_menu()
+    local rows={}
+    for _,tab in ipairs(self:_home_tab_choices(self:_home_preferences(),true)) do
+        local key=tab.key
+        rows[#rows+1]={text=tab.title,keep_menu_open=true,
+            checked_func=function()
+                local hidden=self:_home_preferences().hidden_shelf_tabs or {}
+                return hidden[key]~=true
+            end,
+            callback=function()
+                local home,prefs=self:_home_preferences()
+                home.hidden_shelf_tabs=type(home.hidden_shelf_tabs)=="table" and home.hidden_shelf_tabs or {}
+                home.hidden_shelf_tabs[key]=home.hidden_shelf_tabs[key]~=true or nil
+                if #self:_home_tab_choices(home)==0 then
+                    self:toast("请至少保留一个主页标签",2)
+                    return
+                end
+                self:_home_reconcile_tab(home)
+                if self:_save_home_preferences(home,prefs) then self:_refresh_home_view(nil,"section") end
+            end}
+    end
+    return rows
 end
 
 function Plugin:_set_home_display_size(mode)
@@ -8527,6 +8579,13 @@ function Plugin:_home_apply_library_filter(section,state,home)
     self:_home_apply_section(section)
 end
 
+function Plugin:_home_select_shelf_source(home,state,value)
+    home.sort_by_source=type(home.sort_by_source)=="table" and home.sort_by_source or {}
+    home.sort_by_source[state.source]=state.sort
+    state.source=value
+    state.sort=home.sort_by_source[value] or (value=="weread" and "cloud" or "recent")
+end
+
 function Plugin:_home_set_library_filter(section,key,value,activate)
     local started=os.clock()
     local state,home,preferences=self:_home_library_filter_state(section)
@@ -8534,15 +8593,14 @@ function Plugin:_home_set_library_filter(section,key,value,activate)
     if key=="source" then
         if section=="device" or value~=UnifiedLibrary.section_source(section,value) then return false end
     end
-    local previous_source,previous_sort=state.source,state.sort
-    state[key]=value
+    if key=="source" and section=="shelf" then
+        self:_home_select_shelf_source(home,state,value)
+    else
+        state[key]=value
+    end
     home.page_by_section=type(home.page_by_section)=="table" and home.page_by_section or {}
     home.page_by_section[section]=1
-    if key=="source" and section=="shelf" then
-        home.sort_by_source=type(home.sort_by_source)=="table" and home.sort_by_source or {}
-        home.sort_by_source[previous_source]=previous_sort
-        state.sort=home.sort_by_source[value] or (value=="weread" and "cloud" or "recent")
-    elseif key=="sort" and section=="shelf" then
+    if key=="sort" and section=="shelf" then
         home.sort_by_source=type(home.sort_by_source)=="table" and home.sort_by_source or {}
         home.sort_by_source[state.source]=value
     end
@@ -8913,12 +8971,13 @@ function Plugin:_home_unified_sections(account_rows,generated_rows,local_rows,mp
     self._home_unified_external_state=data.external_state or {}
     self._home_unified_external_state.weread=weread_state
     self._home_unified_raw={shelf=data.shelf or {},device=data.device or {},recent=data.recent or {}}
-    local shelf_state=self:_home_library_filter_state("shelf")
-    local device_state=self:_home_library_filter_state("device")
+    if self:_home_reconcile_tab(home) then self:_save_home_preferences_deferred(home) end
+    local shelf_state=home.library_filters.shelf
+    local device_state=home.library_filters.device
     local shelf=UnifiedLibrary.apply(data.shelf,shelf_state,"shelf")
     shelf=self:_home_apply_weread_group(shelf,shelf_state,home)
     local device=UnifiedLibrary.apply(data.device,device_state,"device")
-    local recent_state=self:_home_library_filter_state("recent")
+    local recent_state=home.library_filters.recent
     local recent=UnifiedLibrary.apply(data.recent,recent_state,"recent")
     return {
         shelf={title="书架",rows=shelf,count=#shelf,empty=self:_home_shelf_empty_text(shelf_state)},
@@ -20551,7 +20610,7 @@ function Plugin:_show_miuread_home_now(force_scan,from_refresh,quiet,refresh_kin
         local _,preferences=self:_home_preferences()
         self:_save_home_preferences_deferred(home,preferences)
     end
-    local tabs=self:_home_build_tabs(active)
+    local tabs=self:_home_build_tabs(active,home)
 
     local controls=self:_home_section_controls(active)
     local empty_action,open_empty=self:_home_empty_source_action(active)

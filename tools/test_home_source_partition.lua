@@ -162,6 +162,51 @@ assert(host:_home_resume_record("book")==records[2],"whole file covers the saved
 assert(Library.section_source("recent","all")=="all")
 print("Home filters, hidden history, and complete-book handoff passed")
 
+local Tabs={}
+local tab_home={active_section="shelf",page_by_section={shelf=3},
+    library_filters={shelf={source="weread",sort="title"}}}
+local function copy_tab_home(value)
+    if type(value)~="table" then return value end
+    local result={}
+    for key,child in pairs(value) do result[key]=copy_tab_home(child) end
+    return result
+end
+local refreshed,toasts=0,0
+function Tabs:_home_preferences() return copy_tab_home(tab_home),{} end
+function Tabs:_save_home_preferences(home) tab_home=home; return true end
+function Tabs:_refresh_home_view(_,kind) assert(kind=="section"); refreshed=refreshed+1 end
+function Tabs:toast() toasts=toasts+1 end
+function Tabs:_home_library_source_keys() return {"weread","wechat_mp","fanqie","zlibrary"} end
+function Tabs:_home_library_filter_state() return tab_home.library_filters.shelf end
+function Tabs:_home_enabled() return true end
+load_methods("function Plugin:_home_tab_choices","function Plugin:_home_page_limit",Tabs,{UnifiedLibrary=Library})
+load_methods("function Plugin:_home_select_shelf_source","function Plugin:_home_set_library_filter",Tabs,{})
+load_methods("function Plugin:home_shelf_tabs_menu","function Plugin:_set_home_display_size",Tabs,{})
+local initial=Tabs:_home_build_tabs("shelf")
+assert(#initial==6 and initial[1].title=="微信读书" and initial[1].selected)
+local extension_center=package.loaded["miuread.extension_center"]
+package.loaded["miuread.extension_center"]={}
+local settings=require("miuread.plugin_settings").menu(Tabs)
+package.loaded["miuread.extension_center"]=extension_center
+assert(settings[1].text=="主页书架标签")
+local switches=settings[1].sub_item_table_func()
+switches[1].callback()
+local visible=Tabs:_home_build_tabs(tab_home.active_section)
+assert(#visible==5 and visible[1].title=="公众号" and visible[1].selected)
+assert(tab_home.page_by_section.shelf==1 and tab_home.sort_by_source.weread=="title")
+assert(not switches[1].checked_func())
+switches[1].callback()
+assert(switches[1].checked_func() and tab_home.library_filters.shelf.source=="wechat_mp")
+for i=1,5 do switches[i].callback() end
+assert(tab_home.active_section=="recent" and #Tabs:_home_build_tabs("recent")==1)
+local before=refreshed
+switches[6].callback()
+assert(toasts==1 and refreshed==before and switches[6].checked_func())
+tab_home.hidden_shelf_tabs.recent=true
+assert(Tabs:_home_reconcile_tab(tab_home) and tab_home.active_section=="device")
+assert(Tabs:_home_build_tabs("device")[1].title=="本地导入")
+print("Home shelf tabs can be hidden from the first settings screen and always leave a reachable tab")
+
 -- Shelf taps use the same menu before and after a complete download.
 local opened,sheet,state,queue,chosen
 local full,preferred

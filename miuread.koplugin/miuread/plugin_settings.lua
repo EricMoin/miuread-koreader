@@ -199,6 +199,7 @@ function M.menu(plugin)
         {text="下载与存储",sub_item_table_func=function() return M.download_storage(plugin) end},
     }
     if plugin:_home_enabled() then
+        table.insert(rows,1,{text="主页书架标签",sub_item_table_func=function() return plugin:home_shelf_tabs_menu() end})
         rows[#rows+1]={text="首页与界面",sub_item_table_func=function() return M.home_interface(plugin) end}
     else
         rows[#rows+1]={text="阅读界面",sub_item_table_func=function() return M.plugin_interface(plugin) end}
