@@ -124,6 +124,25 @@ end
 local api=Api:new(http,store)
 local mp=MP:new(nil,http,store,api)
 
+local attempts,recoveries=0,0
+local test_http=require("miuread.http")
+local initial_error="[MiuReadAuth] error_code=-2011"
+local prior_classifier,prior_code=test_http.is_auth_error,test_http.auth_error_code
+test_http.is_auth_error=function(err) return tostring(err):find("[MiuReadAuth]",1,true)~=nil end
+test_http.auth_error_code=function(err) return tostring(err):match("error_code=(%-?%d+)") end
+local account_mp=MP:new({ _recover_login_session=function() recoveries=recoveries+1; return false,"params error (node)" end },
+    http,store,api)
+function account_mp:_request_articles()
+    attempts=attempts+1
+    error(initial_error,0)
+end
+assert(not pcall(account_mp._fetch_articles,account_mp,"account"))
+assert(attempts==1 and recoveries==1)
+initial_error="params error (node)"
+assert(not pcall(account_mp._fetch_articles,account_mp,"account"))
+assert(attempts==2 and recoveries==1)
+test_http.is_auth_error,test_http.auth_error_code=prior_classifier,prior_code
+
 local first=mp:native_feed(0,false)
 assert(first.articles[1].reviewId=="free" and first.more and first.cursor==30)
 local merged=mp:native_feed(0,true)

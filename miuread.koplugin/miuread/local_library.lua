@@ -102,6 +102,11 @@ function LocalLibrary.is_resource_path(path)
     path = LocalLibrary.normalize(path)
     if path == "" then return false end
     local lower = path:lower()
+    -- A user-selected download folder may live under the KOReader tree.
+    -- Scans starting above KOReader still skip the installation directory.
+    local downloads = "/mnt/us/koreader/downloads"
+    if (lower == downloads or lower:sub(1, #downloads + 1) == downloads .. "/")
+        and not (lower.."/"):find("/../",1,true) then return false end
     for _, root in ipairs(RESOURCE_ROOTS) do
         root = root:lower()
         if lower == root or lower:sub(1, #root + 1) == root .. "/" then return true end

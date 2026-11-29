@@ -18,6 +18,9 @@ end
 function M.comments(plugin)
     -- 收藏、历史和记录列表属于内容页，不放进“设置”。
     local rows={
+        {text="左手翻页",post_text=(plugin.store:preferences().thoughts or {}).left_hand and "左侧下一页" or "右侧下一页",
+            checked_func=function() return (plugin.store:preferences().thoughts or {}).left_hand==true end,keep_menu_open=true,
+            callback=function() plugin:_toggle_comment_left_hand() end},
         {text="在线评论点赞",post_text=plugin:_online_comment_likes_enabled() and "已开启" or "已关闭",
             checked_func=function() return plugin:_online_comment_likes_enabled() end,keep_menu_open=true,
             callback=function() plugin:_toggle_online_comment_likes() end},

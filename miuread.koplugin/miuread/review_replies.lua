@@ -112,6 +112,18 @@ function M.load(store,id,allow_expired,account,book_id)
     return row
 end
 
+function M.cached_counts(store,account,book_id,comments)
+    if account=="" or #comments==0 then return {} end
+    local database=read_db(path(store,book_id))
+    local counts={}
+    for _, comment in ipairs(comments) do
+        local id=tostring(comment.review_id or "")
+        local row=database[cache_key(id,account)]
+        if row and not row.cursor then counts[id]=tonumber(row.total) end
+    end
+    return counts
+end
+
 function M.legacy_ids_for_book(store,book_id)
     local ids={}
     for _,row in pairs(read_db(path(store))) do

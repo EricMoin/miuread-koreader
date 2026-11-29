@@ -132,6 +132,8 @@ load_functions("_show_weread_locked_chapter","_finish_online_read")
 load_functions("_download_access_actions","show_download_status")
 
 plugin.store={auth=function() return auth end}
+local access_cache={}
+function plugin:_book_access_cache() return access_cache end
 function plugin:require_login() return true end
 function plugin:logged_in() return self.signed_out~=true end
 function plugin:_home_account_name() return "Fixture reader" end
@@ -157,6 +159,7 @@ assert(rendered.items[3].text=="账户资料" and rendered.items[4].text=="云�
 assert(not rendered.items[3].keep_menu_open)
 rendered.items[3].callback()
 assert(rendered.title=="账户资料" and rendered.items[3].text=="会员卡" and rendered.items[3].post_text=="终身会员")
+assert(access_cache.account.member.permanent and access_cache.account_at)
 assert(rendered.items[5].text=="章节券" and rendered.items[5].post_text=="2 张")
 assert(rendered.items[6].text=="卡券有效期" and rendered.items[7].keep_menu_open)
 local overview=rendered

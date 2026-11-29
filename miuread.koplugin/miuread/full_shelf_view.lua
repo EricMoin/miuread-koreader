@@ -196,7 +196,7 @@ local function outlined_badge(text, width, height)
     return layer
 end
 
-local function book_card(book, width, height, on_select, on_hold)
+local function book_card(book, width, height, on_select, on_hold, access_badge)
     local title_h = UiScale.dp(31, 27, 44)
     local gap = UiScale.dp(3, 2, 5)
     local cover_h = math.max(UiScale.dp(116, 98, 190), height - title_h - gap)
@@ -229,6 +229,12 @@ local function book_card(book, width, height, on_select, on_hold)
         }
     end
 
+    if access_badge then
+        local badge_h=UiScale.dp(20,18,28)
+        local badge_w=math.min(cover_w,U.utf8_len(access_badge)*UiScale.dp(9,8,12)+UiScale.dp(10,8,15))
+        layer[#layer+1]=OffsetContainer:new{x_off=math.floor((cover_w-badge_w)/2),y_off=cover_h-badge_h,
+            outlined_badge(access_badge,badge_w,badge_h)}
+    end
     local body = VerticalGroup:new{
         align = "center",
         layer,
@@ -293,6 +299,7 @@ function GridShelfWidget:_notify_page()
     if not self.opts or not self.opts.on_page_changed then return end
     local first = (self.page - 1) * self.perpage + 1
     local last = math.min(#(self.opts.books or {}), first + self.perpage - 1)
+    if self.opts.prepare_books then self.opts.prepare_books(first,last) end
     pcall(self.opts.on_page_changed, self.page, first, last, self)
 end
 
@@ -377,7 +384,8 @@ function GridShelfWidget:_build()
         self:_add(layers,
             margin + col * (card_w + col_gap),
             grid_y + row * (card_h + row_gap),
-            book_card(book, card_w, card_h, self.opts.on_select, self.opts.on_hold))
+            book_card(book, card_w, card_h, self.opts.on_select, self.opts.on_hold,
+                self.opts.book_badge and self.opts.book_badge(book)))
         slot = slot + 1
     end
 

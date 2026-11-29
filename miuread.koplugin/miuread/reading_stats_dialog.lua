@@ -537,7 +537,16 @@ function Dialog:_rewards_card(width,height)
             alignment="center",halign="center",height_overflow_show_ellipsis=true,
         })
     end
-    if data.loading then return card(width,height,centered("正在获取本周奖励…",h),pad) end
+    local balance_h=Skin.dp(28,24,35)
+    local balance=data.balance_text and data.balance_text~="" and data.balance_text
+        or (data.loading and "正在读取…" or "暂未取得")
+    body[#body+1]=Ui.textbox("账户书币余额 · "..balance,w,balance_h,
+        Skin.face("cfont",10.6,14.2,8.9),{bold=true,alignment="left"})
+    h=math.max(1,h-balance_h)
+    if data.loading then
+        body[#body+1]=centered("正在获取本周奖励…",h)
+        return card(width,height,body,pad)
+    end
     if data.error then
         local button_h=math.min(h,Skin.dp(44,38,60))
         body[#body+1]=centered(data.error,math.max(1,h-button_h))
@@ -549,7 +558,7 @@ function Dialog:_rewards_card(width,height)
     local sub_h=Skin.dp(23,20,32)
     body[#body+1]=Ui.textbox(data.headline,w,title_h,Skin.face("cfont",10.6,14.2,8.9),{bold=true,alignment="left"})
     body[#body+1]=Ui.textbox(data.summary,w,sub_h,small,{bold=true,alignment="left",fgcolor=Blitbuffer.COLOR_DARK_GRAY})
-    local detail=self.reward_busy and "正在确认领取结果…" or data.notice or data.balance_text
+    local detail=self.reward_busy and "正在确认领取结果…" or data.notice
     local list_h=h-title_h-sub_h
     if detail and detail~="" then
         body[#body+1]=Ui.textbox(detail,w,sub_h,small,{bold=true,alignment="left",fgcolor=Blitbuffer.COLOR_DARK_GRAY})

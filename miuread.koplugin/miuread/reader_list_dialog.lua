@@ -347,16 +347,28 @@ function Dialog:_section_widget(item,width,height)
     local cover_w=math.max(1,math.min(cell_w-6,math.floor(cover_h*.7)))
     for i,card in ipairs(item.cards) do
         local tap=TapBox:new{dimen=Geom:new{w=cell_w,h=body},
-            callback=function() self:_close(card.callback) end}
+            callback=function()
+                if card.stay then return card.callback() end
+                self:_close(card.callback)
+            end}
         local tile=OverlapGroup:new{dimen=Geom:new{w=cell_w,h=body},allow_mirroring=false}
         local cover=card.path and card.path()
         local image=cover and ImageWidget:new{file=cover,width=cover_w,height=cover_h}
             or Skin.frame(cover_w,cover_h,{background=Blitbuffer.COLOR_LIGHT_GRAY})
         tile[#tile+1]=OffsetContainer:new{x_off=math.floor((cell_w-cover_w)/2),image}
+        local detail_h=card.action_label and math.max(1,math.floor(label_h*.44)) or 0
+        local text=card.title
+        if card.author and card.author~="" then text=text.."\n"..card.author end
         tile[#tile+1]=OffsetContainer:new{y_off=cover_h,
-            Ui.textbox(card.title,cell_w,label_h,Skin.face("cfont",10,13,8.5),{
+            Ui.textbox(text,cell_w,label_h-detail_h,Skin.face("cfont",10,13,8.5),{
                 alignment="center",halign="center",
             })}
+        if detail_h>0 then
+            tile[#tile+1]=OffsetContainer:new{y_off=cover_h+label_h-detail_h,
+                Ui.textbox(card.action_label,cell_w,detail_h,Skin.face("cfont",9,12,8),{
+                    bold=true,alignment="center",halign="center",
+                })}
+        end
         tap[1]=tile
         root[#root+1]=OffsetContainer:new{x_off=(i-1)*cell_w,y_off=header,tap}
     end
@@ -457,7 +469,9 @@ function Dialog:_build_content()
     local content_w = panel_w - pad * 2
     local header_h = math.max(Skin.dp(42, 36, 56), math.floor(sh * .041))
     local subtitle = tostring(resolved(self.opts and self.opts.subtitle, "") or "")
-    local subtitle_h = subtitle ~= "" and Skin.dp(27, 23, 36) or 0
+    local large_subtitle=self.opts.large_subtitle==true
+    local subtitle_h = subtitle~="" and (large_subtitle and (self.opts.book_access
+        and Skin.dp(94,80,128) or Skin.dp(55,49,73)) or Skin.dp(27,23,36)) or 0
     local categories = self:_categories()
     local selected = self:_selected_category()
     self.selected_key = tostring(selected and selected.key or "all")
@@ -594,9 +608,11 @@ function Dialog:_build_content()
     end
 
     if subtitle_h > 0 then
+        local face=large_subtitle and Skin.face("cfont",14.5,19,12.8) or Skin.face("smallinfofont",8.7,11.5,7.4)
         root[#root + 1] = OffsetContainer:new{x_off = panel_x + pad, y_off = y,
-            Ui.textbox(subtitle, content_w, subtitle_h, Skin.face("smallinfofont", 8.7, 11.5, 7.4), {
-                alignment = "center", halign = "center", fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+            Ui.textbox(subtitle, content_w, subtitle_h, face, {
+                alignment="center",halign="center",bold=large_subtitle,
+                fgcolor=large_subtitle and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY,
             })}
         y = y + subtitle_h
     end
@@ -736,6 +752,12 @@ function M.refresh(dialog)
         return true
     end
     return false
+end
+function M.set_subtitle(dialog,subtitle,large)
+    if not dialog or dialog~=live_dialog or dialog.closed or #dialog.stack>0 then return false end
+    dialog.opts.subtitle=subtitle
+    if large~=nil then dialog.opts.large_subtitle=large end
+    return M.refresh(dialog)
 end
 function M.close()
     if live_dialog and not live_dialog.closed then live_dialog:_close(nil, true) end

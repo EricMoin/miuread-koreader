@@ -450,18 +450,13 @@ end
 
 function MP:_fetch_articles(book_id)
     local ok, data = pcall(self._request_articles, self, book_id)
-    if not ok and Http.is_auth_error(data) then
-        local renewed, renew_error = pcall(self.reader.renew, self.reader)
-        logger.warn("[MiuRead][MP] article-list credential renewal",
-            "ok=", tostring(renewed), "error=", renewed and "" or tostring(renew_error))
-        if renewed then ok, data = pcall(self._request_articles, self, book_id) end
-    end
-    if not ok and Http.is_auth_error(data) then
-        local recovered, recover_error = pcall(self.reader._recover_login_session, self.reader)
+    local parameter_error = not ok and tostring(data):lower():find("params error",1,true)
+    if not ok and not parameter_error and Http.is_auth_error(data) then
+        local called, renewed = pcall(self.reader._recover_login_session, self.reader)
+        local recovered = called and renewed == true
         logger.warn("[MiuRead][MP] article-list login recovery",
-            "ok=", tostring(recovered), "error=", recovered and "" or tostring(recover_error))
+            "ok=", tostring(recovered), "initial=", tostring(Http.auth_error_code(data) or "auth"))
         if recovered then
-            pcall(self.reader.renew, self.reader)
             ok, data = pcall(self._request_articles, self, book_id)
         end
     end

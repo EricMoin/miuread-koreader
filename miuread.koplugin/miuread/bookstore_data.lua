@@ -31,6 +31,8 @@ function M.book(row)
     return {
         bookId=id, title=text(b.title)~="" and text(b.title) or "未命名",
         author=text(b.author), cover=text(b.cover), category=text(b.category),
+        price=number(b.price),payType=number(b.payType),paid=b.paid,soldout=b.soldout,
+        intergrateAttr=b.intergrateAttr,maxFreeChapter=b.maxFreeChapter,shortTimeRead=b.shortTimeRead,
         intro=U.utf8_truncate(text(b.intro or b.description),600,"…"),
         reason=U.utf8_truncate(text(row.reason or b.reason),100,"…"),
         newRating=number(b.newRating or row.newRating),

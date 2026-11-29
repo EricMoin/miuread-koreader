@@ -31,6 +31,15 @@ function client:request(_,_,payload)
     error("lost reply without processing")
 end
 assert(Rewards.claim(client,4,1,2).state=="unconfirmed" and client.writes==2)
+local balance_client={}
+function balance_client:request(method,path,fields,stage,options)
+    assert(method=="POST" and path=="/pay/balance" and stage=="account")
+    assert(fields.zoneid=="1" and fields.release==1 and fields.pf=="wechat_wx-2001-android-100-weread")
+    assert(options.no_auth_recovery)
+    return {balance=0,giftBalance=0}
+end
+assert(Rewards.balance(balance_client)==0)
+assert(Rewards.balance_text(0)=="0.00 书币" and Rewards.balance_text(nil)=="暂未取得")
 
 local Weather=require("miuread.weather")
 local http={}

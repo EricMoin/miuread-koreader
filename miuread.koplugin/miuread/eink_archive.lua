@@ -127,10 +127,22 @@ local function read_zip(file, password, root, opt)
             images[#images+1] = entry
         end
     end
-    local ordered
+    local ordered, image_archive
     if manifest then
         local ok,info=pcall(Json.decode,extract(manifest))
         if not ok or type(info)~="table" then error("E-Ink 章节清单无法解析") end
+        if opt.book_id and tostring(info.bookId or "")==tostring(opt.book_id) then
+            for _, key in ipairs({"data","chapters","updated"}) do
+                for _, row in ipairs(type(info[key])=="table" and info[key] or {}) do
+                    if type(row)=="table" and tostring(row.chapterUid)==tostring(opt.chapter_uid)
+                        and type(row.tar)=="string" and row.tar~="" then
+                        image_archive=row.tar
+                        break
+                    end
+                end
+                if image_archive then break end
+            end
+        end
         if type(info.chapters)=="table" then
             local chapter
             for _,row in ipairs(info.chapters) do
@@ -191,15 +203,15 @@ local function read_zip(file, password, root, opt)
         assets[#assets+1] = {href="images/native-"..i..ext,data_path=path,mime=mime,source=entry.name,_temporary_root=root}
     end
     return ordered[1].text and Codec.text_xhtml(body) or body, table.concat(styles,"\n"), assets,
-        #ordered==1 and not ordered[1].text
+        #ordered==1 and not ordered[1].text,image_archive
 end
 
 function M.read(path, envelope, vid, root, opt)
     local password = Crypto.password(envelope,vid)
     local file = assert(io.open(path,"rb"),"无法读取 E-Ink 章节包")
-    local ok,a,b,c,d = pcall(read_zip,file,password,root,opt or {})
+    local ok,a,b,c,d,e = pcall(read_zip,file,password,root,opt or {})
     file:close()
     if not ok then error(a,0) end
-    return a,b,c,d
+    return a,b,c,d,e
 end
 return M

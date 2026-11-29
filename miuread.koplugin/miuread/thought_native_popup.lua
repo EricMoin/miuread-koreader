@@ -371,6 +371,7 @@ function NativePopup:_content_identity()
             parts[#parts + 1] = table.concat({
                 clean(item.author),
                 tostring(tonumber(item.likes or 0) or 0),
+                tostring(item.reply_count or ""),
                 clean_body(item.content),
                 tostring(item.review_id or ""),
             }, "\31")
@@ -390,6 +391,7 @@ function NativePopup:_layout_cache_key(width, maximum_height, metrics)
         tostring(metrics.meta_size),
         tostring(metrics.source_size),
         self.online_likes_enabled == true and "likes-on" or "likes-off",
+        self.on_replies_callback and "replies-on" or "replies-off",
         clean(self.font_name),
         ThoughtFaceFactory:signature(),
     }, "|")
@@ -397,10 +399,12 @@ end
 
 function NativePopup:_measure_piece(piece, width, metrics)
     self._measurement_cache = self._measurement_cache or {}
+    local comment=self.comments and self.comments[tonumber(piece.comment_index)]
     local key = table.concat({
         clean(piece.author),
         tostring(tonumber(piece.likes or 0) or 0),
         self.online_likes_enabled == true and tostring(piece.review_id or "") or "",
+        tostring(comment and comment.reply_count or ""),
         piece.continuation and "1" or "0",
         clean_body(piece.content),
         tostring(width),
@@ -491,6 +495,19 @@ function NativePopup:_piece_widget(piece, width, metrics, interactive)
     -- some Kindle font metrics. Keep the row muted so the comment body remains
     -- the primary reading focus.
     local comment=self.comments and self.comments[tonumber(piece.comment_index)]
+    local reply_count=comment and tonumber(comment.reply_count)
+    local reply_button,reply_width
+    if reply_count and reply_count>0 and not piece.continuation and not comment.own
+        and self.on_replies_callback and clean(comment.review_id)~="" then
+        local label=TextWidget:new{text=" · "..tostring(reply_count).." 条回复",
+            face=metrics.meta_face,fgcolor=MUTED_TEXT_COLOR}
+        local size=label:getSize()
+        reply_width=size.w
+        reply_button=LikeButton:new{dimen=Geom:new{w=size.w,h=size.h},
+            callback=function() return self:_handle_action(4,comment) end,label}
+        if interactive then self.reply_buttons[#self.reply_buttons+1]=reply_button end
+    end
+    local meta_width=math.max(1,width-(reply_width or 0))
     local can_like = self.online_likes_enabled == true and not piece.continuation
         and not (comment and comment.own) and clean(piece.review_id) ~= ""
     if can_like then
@@ -503,7 +520,7 @@ function NativePopup:_piece_widget(piece, width, metrics, interactive)
         local suffix_size = suffix:getSize()
         local heart_w = math.max(26, math.floor(metrics.meta_size * 1.55 + .5))
         local heart_h = math.max(suffix_size.h, math.floor(metrics.meta_size * 1.35 + .5))
-        local author_w = math.max(1, width - suffix_size.w - heart_w)
+        local author_w = math.max(1, meta_width - suffix_size.w - heart_w)
         local author_widget = self:_text_box(author, metrics.meta_face, author_w, {
             line_height = 0.10,
             fgcolor = MUTED_TEXT_COLOR,
@@ -531,6 +548,7 @@ function NativePopup:_piece_widget(piece, width, metrics, interactive)
             author_widget,
             suffix,
             heart,
+            reply_button,
         }
     else
         local meta
@@ -541,10 +559,11 @@ function NativePopup:_piece_widget(piece, width, metrics, interactive)
         else
             meta = author
         end
-        group[#group + 1] = self:_text_box(meta, metrics.meta_face, width, {
+        local author_box = self:_text_box(meta, metrics.meta_face, meta_width, {
             line_height = 0.10,
             fgcolor = MUTED_TEXT_COLOR,
         })
+        group[#group + 1] = reply_button and HorizontalGroup:new{author_box,reply_button} or author_box
     end
     group[#group + 1] = VerticalSpan:new{height = metrics.meta_body_gap}
     group[#group + 1] = self:_text_box(content, metrics.body_face, width, {
@@ -947,6 +966,7 @@ function NativePopup:_build_comment_page(width, metrics, target_height)
     local hit_targets = {}
     local cursor_y = 0
     self.like_buttons = {}
+    self.reply_buttons = {}
     if #page == 0 then
         local empty_h = math.max(metrics.body_size * 2, Screen:scaleBySize(38))
         local top_gap = math.max(6, Screen:scaleBySize(5))
@@ -1656,6 +1676,10 @@ function NativePopup:onTapPage(_, ges)
     if not pos then return false end
     if self.close_dimen and not pos:notIntersectWith(self.close_dimen) then return self:_close() end
     if pos:notIntersectWith(self.popup_dimen) then return self:_close() end
+    for _, button in ipairs(self.reply_buttons or {}) do
+        local dimen=button.dimen
+        if tonumber(dimen.x) and tonumber(dimen.y) and not pos:notIntersectWith(dimen) then return button:trigger() end
+    end
     for _, button in ipairs(self.like_buttons or {}) do
         local dimen = button and button.dimen
         if dimen and tonumber(dimen.x) and tonumber(dimen.y) and not pos:notIntersectWith(dimen) then
@@ -1664,15 +1688,15 @@ function NativePopup:onTapPage(_, ges)
     end
     if self.on_more_callback and self.page_indicator_dimen and not pos:notIntersectWith(self.page_indicator_dimen)
         and self._pagination_complete and self.page_index>=#(self.pages or {})
-        and pos.x>=self.page_indicator_dimen.x+self.page_indicator_dimen.w*.25 then
+        then
         return self:_change_page(1)
     end
     local comment=self:_comment_at_position(pos)
     if comment and comment.own then return self:_show_action_menu(comment) end
     if pos.x < self.popup_dimen.x + math.floor(self.popup_dimen.w / 2) then
-        return self:_change_page(-1)
+        return self:_change_page(self.left_hand and 1 or -1)
     end
-    return self:_change_page(1)
+    return self:_change_page(self.left_hand and -1 or 1)
 end
 
 function NativePopup:onHoldComment(_, ges)
@@ -1739,6 +1763,7 @@ function NativePopup:_reopen(opts)
     self.width_ratio = opts.width_ratio
     self.height_ratio = opts.height_ratio
     self.online_likes_enabled = opts.online_likes_enabled == true
+    self.left_hand = opts.left_hand == true
     self.on_close_callback = opts.on_close
     self.on_interact_callback = opts.on_interact
     self.on_like_callback = opts.on_like
@@ -1786,6 +1811,7 @@ function M.show(opts)
             height_ratio = opts.height_ratio,
             page_index = opts.page_index or 1,
             online_likes_enabled = opts.online_likes_enabled == true,
+            left_hand = opts.left_hand == true,
             on_close_callback = opts.on_close,
             on_interact_callback = opts.on_interact,
             on_like_callback = opts.on_like,

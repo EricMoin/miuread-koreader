@@ -65,6 +65,9 @@ function host:_run_interactive_network(_,_,worker,done,opts)
     return true
 end
 function host:book_menu(book,back) opened=book; back() end
+function host:_book_access_badge(book)
+    if book.bookId=="r1" then return "体验卡可读" end
+end
 function host:show_book_sources() opened="sources" end
 function host:search_dialog(title,back) opened=title; back() end
 function host:_shelf_covers_enabled() return false end
@@ -72,6 +75,7 @@ online=true
 Storefront.open(host)
 assert(#calls==1 and calls[1]=="home" and repaints==1)
 assert(menu.title=="微信读书书城" and menu.rows[1].text=="猜你喜欢" and menu.rows[1].cards[1].title=="推荐书1")
+assert(menu.rows[1].cards[1].author=="体验卡可读")
 assert(menu.opts.toolbar[1][1].label=="搜索书名、作者")
 menu.opts.on_page_change(2)
 menu.opts.toolbar[1][1].callback()
@@ -81,6 +85,7 @@ menu.rows[1].section_actions[1].callback()
 assert(menu.rows[1].cards[1].title=="推荐书4")
 menu.rows[1].section_actions[2].callback()
 assert(menu.title=="猜你喜欢" and #menu.rows==7)
+assert(menu.rows[1].post_text=="体验卡可读")
 menu.rows[2].callback()
 assert(opened.bookId=="r2" and #calls==1,"return to discovery must reuse loaded books")
 menu.opts.on_back()

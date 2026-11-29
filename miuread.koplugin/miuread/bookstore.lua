@@ -212,7 +212,7 @@ function M.open(plugin,force)
     local function reopen() M.open(plugin) end
     local view
     local function book_row(book,on_back)
-        return {text=book.title,post_text=book.author,
+        return {text=book.title,post_text=plugin:_book_access_badge(book) or book.author,
             callback=function() close_discovery(); plugin:book_menu(book,on_back) end}
     end
     local function open_section(section)
@@ -239,6 +239,7 @@ function M.open(plugin,force)
             for i=1,math.min(#section.books,3) do
                 local book=section.books[(offset+i-1)%#section.books+1]
                 cards[#cards+1]={book=book,title=book.title,callback=book_row(book,reopen).callback,
+                    author=plugin:_book_access_badge(book),
                     path=function() return s.cover_paths and s.cover_paths[book.cover] end}
             end
             if section.kind==23 and #section.books>3 then
@@ -277,7 +278,8 @@ function M.open(plugin,force)
                 plugin:search_dialog("搜索微信读书",reopen)
             end}},
             {{label="分类",callback=function() close_discovery(); M.categories(plugin,false) end},
-             {label="榜单",callback=function() close_discovery(); M.categories(plugin,true) end}},
+             {label="榜单",callback=function() close_discovery(); M.categories(plugin,true) end},
+             {label="书币购书",callback=function() close_discovery(); M.bookcoins(plugin) end}},
         },
         on_dismiss=close_discovery,
     })
@@ -306,6 +308,56 @@ function M.open(plugin,force)
         ReaderList.refresh(view)
     end
     return view
+end
+
+function M.bookcoins(plugin,cursor,previous)
+    if not plugin:require_login() then return false end
+    local s=state(plugin)
+    cursor=cursor or 0
+    local back=previous or function() M.open(plugin) end
+    local function reload() M.bookcoins(plugin,cursor,previous) end
+    return request(plugin,"coin-catalog:"..cursor,"书币购书",function(api)
+        local native=api:_native({})
+        local coins=require("miuread.eink_bookcoins")
+        local data=Data.page("recommend",native:recommend_books(cursor,8),cursor,8)
+        local quote_context={funds=coins.balance(native)}
+        local offers,failed={},0
+        for _,book in ipairs(data.books) do
+            if book.bookId:match("^%d+$") and coins.can_offer(book) then
+                local ok,quote=pcall(coins.quote,native,book.bookId,nil,quote_context)
+                if not ok or quote.state=="unavailable" then
+                    failed=failed+1
+                elseif quote.state=="ready" or quote.state=="insufficient" then
+                    offers[#offers+1]={book=book,price=quote.price,affordable=quote.state=="ready"}
+                end
+            end
+        end
+        return {offers=offers,failed=failed,balance=quote_context.funds.total,
+            next_cursor=data.next_cursor,has_more=data.has_more}
+    end,function(ok,value)
+        if not ok then plugin:info(error_message(plugin,value,"书币购书")); return end
+        local rows,cards={},{}
+        for _,offer in ipairs(value.offers) do
+            local book=offer.book
+            if #cards==0 then rows[#rows+1]={text="书城推荐",cards=cards} end
+            cards[#cards+1]={book=book,title=book.title,author=plugin:_book_access_badge(book) or book.author,
+                action_label=string.format("%.2f 书币 · %s",offer.price/100,offer.affordable and "购买" or "查看"),
+                stay=true,callback=function() plugin:_show_weread_bookcoins(book,nil,reload) end,
+                path=function() return s.cover_paths and s.cover_paths[book.cover] end}
+            if #cards==3 then cards={} end
+        end
+        if #value.offers==0 then rows[1]={text="这批推荐暂无可用书币购买的整本书",enabled=false} end
+        if value.failed>0 then rows[#rows+1]={text="部分书价未能核对，可刷新重试",enabled=false} end
+        local title=value.balance and string.format("书币余额 %.2f",value.balance/100) or "书币余额暂未取得"
+        local function more()
+            if value.has_more then M.bookcoins(plugin,value.next_cursor,reload) end
+        end
+        local actions={{label="刷新",callback=reload}}
+        if value.has_more then actions[#actions+1]={label="下一批",callback=more} end
+        plugin:_show_miuread_menu(title,rows,{subtitle="书币到期 · 暂未取得",page_size=3,card_rows=true,
+            toolbar={actions},on_back=back,
+            on_visible=function(...) load_visible_covers(plugin,s,...) end})
+    end,80)
 end
 
 category_rows=function(plugin,entries,on_back)
@@ -439,6 +491,7 @@ local function show_page(plugin,s,spec,page,cached)
     if plugin._shelf_view then plugin:_close_current_shelf() end
     s.view=ShelfView.show{
         title=title,books=books,show_covers=show_covers,selected_tab="",
+        book_badge=function(book) return plugin:_book_access_badge(book) end,
         tabs={{id="back",label="返回",callback=back},
             {id="previous",label="上一页",callback=previous},
             {id="next",label=page.has_more and "下一页" or "已到底",callback=next_page}},

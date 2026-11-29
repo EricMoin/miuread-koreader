@@ -42,6 +42,7 @@ local function group_content_signature(group)
             tostring(item.abstract or ""),
             Thoughts.comment_text(item.content),
             tostring(tonumber(item.likes or 0) or 0),
+            tostring(item.reply_count or ""),
         }, "\31")
     end
     return table.concat(parts, "\30")
@@ -565,6 +566,7 @@ function Thoughts.native_parts(group)
                     author = author,
                     content = content,
                     likes = tonumber(item.likes or 0) or 0,
+                    reply_count = tonumber(item.reply_count),
                     review_id = review_id,
                     created = tonumber(item.created or 0) or 0,
                 }

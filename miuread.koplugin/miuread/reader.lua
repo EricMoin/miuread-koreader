@@ -1318,11 +1318,24 @@ function Reader:_eink_style_key(book,opt,version)
         ..":"..tostring(opt.web_catalog_version or "")..":"..tostring(opt.translation==true)
         ..":"..tostring(opt.eink_only==true)
 end
-function Reader:_eink_style(book,chapter,opt,version)
+function Reader:_eink_style(book,chapter,opt,version,html)
     local id=tostring(book.bookId or book.book_id)
     local key=self:_eink_style_key(book,opt,version)
     if self._eink_styles and self._eink_styles.key==key then return self._eink_styles.css end
-    if opt.eink_only then error("E-Ink 章节包缺少书籍样式",0) end
+    if opt.eink_only then
+        local styles={}
+        local head=tostring(html or ""):match("<[hH][eE][aA][dD][^>]*>(.-)</[hH][eE][aA][dD]%s*>") or ""
+        for block in head:gmatch("<[sS][tT][yY][lL][eE][^>]*>(.-)</[sS][tT][yY][lL][eE]%s*>") do
+            styles[#styles+1]=block
+        end
+        for attrs in head:gmatch("<[lL][iI][nN][kK]([^>]*)>") do
+            if tostring(image_attr(attrs,"rel") or ""):lower():find("stylesheet",1,true)
+                and image_trim(image_attr(attrs,"href"))~="" then
+                error("E-Ink 章节包缺少引用的书籍样式",0)
+            end
+        end
+        return table.concat(styles,"\n")
+    end
     -- Native per-chapter archives need not contain the book-wide stylesheet.
     -- Fetch that Web resource once; never download Web chapter bodies here.
     local state=self:chapter_state(id,chapter.chapterUid or chapter.uid,opt.keepalive,opt.translation==true)
@@ -1422,9 +1435,12 @@ function Reader:eink_chapter(book, chapter, format, opt)
         local archive_options={}
         for key,value in pairs(opt) do archive_options[key]=value end
         archive_options.chapter_uid=uid
-        local html,css,assets,single_source = require("miuread.eink_archive").read(downloaded,envelope,vid,root,archive_options)
+        archive_options.book_id=id
+        local html,css,assets,single_source,manifest_tar = require("miuread.eink_archive").read(downloaded,envelope,vid,root,archive_options)
         os.remove(archive)
-        if not has_readable_content(html,true) and not (chapter_info and chapter_info.tar and opt.images~=false) then
+        local Resources=require("miuread.eink_resources")
+        local tar=Resources.image_url(manifest_tar) and manifest_tar or optional_value(chapter_info and chapter_info.tar)
+        if not has_readable_content(html,true) and not (tar and opt.images~=false) then
             error("E-Ink 章节正文为空")
         end
         if opt.translation and opt.require_translation~=false
@@ -1434,7 +1450,7 @@ function Reader:eink_chapter(book, chapter, format, opt)
         local version=chapter_info and chapter_info.version
         if css == "" then
             native_stage="style"
-            css = format=="txt" and "body{line-height:1.75;margin:5%;}" or self:_eink_style(book,chapter,opt,version)
+            css = format=="txt" and "body{line-height:1.75;margin:5%;}" or self:_eink_style(book,chapter,opt,version,html)
         else
             self._eink_styles={key=self:_eink_style_key(book,opt,version),css=css}
         end
@@ -1467,7 +1483,6 @@ function Reader:eink_chapter(book, chapter, format, opt)
             local source_map = {}
             for _,asset in ipairs(assets) do image_map_add(source_map,asset.source,"../"..asset.href) end
             local chapter_assets=#assets
-            local tar=optional_value(chapter_info and chapter_info.tar)
             if state.allow_deferred_images and opt.image_repair_requested~=false
                 and not opt.limited_online and state.online_expires==nil then
                 local login=tostring((self.store:auth() or {}).login_session_id or "")
@@ -1477,7 +1492,6 @@ function Reader:eink_chapter(book, chapter, format, opt)
             local image_http_status
             if tar then
                 state.image_archive_expected=true
-                local Resources=require("miuread.eink_resources")
                 local path=root.."/eink-chapter-images.archive"
                 local archive_downloaded=false
                 local loaded,extra=pcall(function()
@@ -1494,6 +1508,8 @@ function Reader:eink_chapter(book, chapter, format, opt)
                     if type(Http.is_auth_error)=="function" and Http.is_auth_error(extra) then error(extra,0) end
                     image_failure_reason=archive_downloaded and "archive_extract_failed" or "archive_download_failed"
                     image_http_status=tonumber(tostring(extra):match("HTTP (%d%d%d)"))
+                    logger.warn("[MiuRead][Reader] image archive failed",
+                        "chapter=",uid,"stage=",image_failure_reason,"detail=",Util.redact_url(Util.first_line(extra,160)))
                 end
                 state.image_archive_ok=loaded
                 if loaded then

@@ -49,9 +49,12 @@ function M.query(client)
 end
 
 function M.balance(client)
-    local value=client:request("POST","/pay/balance",{pf=PLATFORM},"rewards",
-        {timeout={3,5},no_auth_recovery=true})
-    return tonumber(value.balance)
+    local funds=require("miuread.eink_bookcoins").balance(client,{timeout={3,5},no_auth_recovery=true})
+    return funds.total and funds.total/100 or nil
+end
+
+function M.balance_text(balance)
+    return type(balance)=="number" and string.format("%.2f 书币",balance) or "暂未取得"
 end
 
 function M.presentation(model,balance,week)
@@ -87,7 +90,7 @@ function M.presentation(model,balance,week)
     local headline=claimable>0 and ("还有 "..claimable.." 档可领取") or "本周暂无可领取奖励"
     if #rows>0 and claimed==#rows then headline="本周奖励已全部领取" end
     return {rows=rows,headline=headline,summary=table.concat(summary," · "),
-        balance_text=type(balance)=="number" and string.format("%.2f 书币",balance) or ""}
+        balance_text=M.balance_text(balance)}
 end
 
 function M.claim(client,id,kind,quantity)
