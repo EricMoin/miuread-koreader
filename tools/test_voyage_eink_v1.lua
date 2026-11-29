@@ -21,7 +21,7 @@ local function xml(value)
 end
 local make_dir=assert(TEST_MKDIR)
 package.loaded["miuread.util"]={
-    mkdir=make_dir,remove_tree=function() end,xml=xml,redact_url=tostring,
+    mkdir=make_dir,remove_tree=function() end,xml=xml,redact_url=tostring,first_line=tostring,
     copy=function(input) local output={} for key,value in pairs(input) do output[key]=value end return output end,
     id_name=function(s) return (tostring(s):gsub("[^%w_.%-]","_")) end,
     file_exists=function(path)
@@ -285,6 +285,15 @@ package.loaded["miuread.eink_archive"].read=function()
 end
 local redirected=route:chapter(book,chapter,"epub",{})
 assert(redirected:find("../images/remote",1,true) and not redirected:find("static.qpic.cn",1,true))
+function http:request(opt)
+    assert(opt.url=="https://res.weread.qq.com/wrepub/manifest.tar")
+    write(opt.sink_path,"mock archive")
+    return "",200,{["Content-Length"]=tostring(#"mock archive")}
+end
+package.loaded["miuread.eink_archive"].read=function()
+    return chapter_xhtml,css,{},true,"https://res.weread.qq.com/wrepub/manifest.tar"
+end
+assert(route:chapter(book,chapter,"epub",{}):find("../images/eink-resource-1.png",1,true))
 http.request=archive_request
 package.loaded["miuread.eink_archive"].read=function()
     return '<p><img src="//res.weread.qq.com/wrepub/%63over.png?key=fixture"/></p>',css,{
@@ -302,8 +311,18 @@ local _,same_css=route:chapter(book,chapter,"epub",{})
 assert(same_css==css and not requests[#requests].url:find("chapters=0,",1,true))
 reader._eink_styles=nil
 reader.chapter_state=function() web_calls=web_calls+1; error("legacy Web reader") end
+local styleless,empty_css=route:chapter(book,chapter,"epub",{})
+assert(styleless:find("Fixture text",1,true) and empty_css=="" and web_calls==0)
+package.loaded["miuread.eink_archive"].read=function()
+    return '<html><head><style>p { color: black; }</style></head><body><p>Fixture</p></body></html>',"",{}
+end
+local _,inline_css=route:chapter(book,chapter,"epub",{})
+assert(inline_css=="p { color: black; }" and web_calls==0)
+package.loaded["miuread.eink_archive"].read=function()
+    return '<html><head><link rel="stylesheet" href="missing.css"/></head><body><p>Fixture</p></body></html>',"",{}
+end
 ok,err=pcall(route.chapter,route,book,chapter,"epub",{})
-assert(not ok and err:find("E-Ink 章节包缺少书籍样式",1,true) and web_calls==0)
+assert(not ok and err:find("缺少引用的书籍样式",1,true) and web_calls==0)
 package.loaded["miuread.eink_archive"].read=function()
     return '<p>Fixture text <img src="https://weread.qq.com/web/reader/legacy-image.png"/></p>',css,{}
 end

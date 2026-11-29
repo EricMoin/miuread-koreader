@@ -728,6 +728,8 @@ local function normalize(v)
     local b=v.bookInfo or v.book or v
     return {bookId=tostring(b.bookId or v.bookId or ""),title=b.title or v.title or "未命名",
         author=b.author or v.author or "",cover=b.cover or v.cover,category=b.category or v.category,
+        paid=b.paid,payType=b.payType,soldout=b.soldout,price=b.price,intergrateAttr=b.intergrateAttr,
+        maxFreeChapter=b.maxFreeChapter,shortTimeRead=b.shortTimeRead,mcardDiscount=b.mcardDiscount,
         progress=tonumber(v.progress or b.progress or 0) or 0,updateTime=tonumber(v.updateTime or b.updateTime or 0) or 0,
         format=b.format or v.format,type=b.type or b.book_type or v.type or v.book_type}
 end
@@ -2144,6 +2146,13 @@ function Plugin:show_eink_account_overview()
         if value.changed then self:_apply_interactive_auth(value) end
         local row=value.overview
         if row.download_entitlement then self:_save_download_entitlement_state(row.download_entitlement) end
+        if row.remaining~=nil or row.permanent then
+            local state=self:_book_access_cache()
+            local snapshot=U.copy(row)
+            snapshot.observed_at=os.time()
+            state.account={member=snapshot}
+            state.account_at=snapshot.observed_at
+        end
         local balance=row.balance and string.format("%.2f",row.balance) or "暂未取得"
         local gift=row.gift_balance and string.format("%.2f",row.gift_balance) or "暂未取得"
         local function remaining(seconds,expires,expired)
@@ -2202,7 +2211,10 @@ function Plugin:_show_weread_member_qr(on_refresh)
     dialog=ButtonDialog:new{title="微信扫码购买会员卡",title_align="center",buttons={
         {{text="我已购买，刷新天数",callback=function()
             UIManager:close(dialog)
-            if self.store:auth().login_session_id==auth.login_session_id then on_refresh() end
+            if self.store:auth().login_session_id==auth.login_session_id then
+                self:_invalidate_book_access()
+                on_refresh()
+            end
         end}},
         {{text="关闭",callback=function() UIManager:close(dialog) end}},
     }}
@@ -3240,6 +3252,7 @@ function Plugin:show_shelf_search_dialog(mp_mode,source_rows,section)
                     title=(section=="generated" and "已生成书籍 · " or "账号书架 · ").."搜索 “"..q.."” · "..tostring(#results).."本",
                     books=results,
                     prepare_books=function(books) self:_prepare_shelf_rows(books) end,
+                    book_badge=function(book) return self:_book_access_badge(book) end,
                     show_actions=false,
                     show_tabs=false,
                     show_covers=show_covers,
@@ -3747,6 +3760,7 @@ function Plugin:show_shelf(mp_mode,force_remote,section)
             title="微信书架 · "..(section=="generated" and "已生成" or "书籍").." · "..tostring(#rows).."本",
             books=rows,selected_tab=section=="generated" and "generated" or "books",
             prepare_books=function(books) self:_prepare_shelf_rows(books) end,
+            book_badge=function(book) return self:_book_access_badge(book) end,
             tabs=self:_shelf_tabs(section=="generated" and "generated" or "books"),
             show_covers=show_covers,
             on_search=function() self:show_shelf_search_dialog(mp_mode,all_rows,section) end,
@@ -3957,7 +3971,8 @@ function Plugin:_home_preferences()
         home.display_size="standard"
         changed=true
     end
-    if home.ui_font_mode~="default" and home.ui_font_mode~="follow" and home.ui_font_mode~="custom" then
+    if home.ui_font_mode~="default" and home.ui_font_mode~="follow" and home.ui_font_mode~="custom"
+        and home.ui_font_mode~="shared" then
         home.ui_font_mode="default"
         changed=true
     end
@@ -6703,7 +6718,7 @@ function Plugin:_home_ui_font_name(home)
     home=type(home)=="table" and home or (self.store:preferences().home_ui or {})
     local mode=tostring(home.ui_font_mode or "default")
     if mode=="follow" then return self:_home_ui_body_font_name() end
-    if mode=="custom" then
+    if mode=="custom" or mode=="shared" then
         local value=U.trim(tostring(home.ui_font_face or ""))
         return value~="" and value or nil
     end
@@ -6717,8 +6732,9 @@ function Plugin:_home_ui_font_label(home)
         local name=self:_home_ui_body_font_name()
         return name and ("跟随正文 · "..name) or "跟随正文"
     end
-    if mode=="custom" then
+    if mode=="custom" or mode=="shared" then
         local name=U.trim(tostring(home.ui_font_face or ""))
+        if mode=="shared" then return name~="" and ("与正文共用 · "..name) or "与正文共用" end
         return name~="" and name or "自定义字体"
     end
     return "界面默认"
@@ -6726,14 +6742,17 @@ end
 
 function Plugin:_set_home_ui_font(mode,face)
     mode=tostring(mode or "default")
-    if mode~="follow" and mode~="custom" then mode="default" end
+    if mode~="follow" and mode~="custom" and mode~="shared" then mode="default" end
     local home,preferences=self:_home_preferences()
+    if mode=="custom" and home.ui_font_mode=="shared" then mode="shared" end
+    if mode=="shared" and face==nil then face=self:_home_ui_font_name(home) or self:_home_ui_body_font_name() end
     home.ui_font_mode=mode
     if face~=nil then home.ui_font_face=U.trim(tostring(face or "")) end
     if mode=="custom" and U.trim(tostring(home.ui_font_face or ""))=="" then
         home.ui_font_mode="default"
     end
     self:_save_home_preferences(home,preferences)
+    if mode=="shared" and self.ui and self.ui.font then self:_apply_shared_reader_font() end
     if HomeView.is_shown() then self:_refresh_home_view("觅阅界面字体已更新","full")
     else self:toast("觅阅界面字体已更新",2) end
     return true
@@ -6750,7 +6769,8 @@ function Plugin:home_ui_font_face_menu()
             text=label,
             checked_func=function()
                 local home=self:_home_preferences()
-                return home.ui_font_mode=="custom" and tostring(home.ui_font_face or "")==selected
+                return (home.ui_font_mode=="custom" or home.ui_font_mode=="shared")
+                    and tostring(home.ui_font_face or "")==selected
             end,
             keep_menu_open=true,
             callback=function() self:_set_home_ui_font("custom",selected) end,
@@ -6764,6 +6784,11 @@ function Plugin:home_ui_font_menu()
     return {
         {text="界面默认字体",checked_func=function() return self:_home_preferences().ui_font_mode=="default" end,keep_menu_open=true,callback=function() self:_set_home_ui_font("default") end},
         {text="跟随阅读正文字体",post_text=self:_home_ui_body_font_name() or "最近使用",checked_func=function() return self:_home_preferences().ui_font_mode=="follow" end,keep_menu_open=true,callback=function() self:_set_home_ui_font("follow") end},
+        {text="主页与正文使用同一字体",checked_func=function() return self:_home_preferences().ui_font_mode=="shared" end,
+            keep_menu_open=true,callback=function()
+                local mode=self:_home_preferences().ui_font_mode
+                self:_set_home_ui_font(mode=="shared" and "follow" or "shared")
+            end},
         {text="自定义字体",post_text=home.ui_font_mode=="custom" and self:_home_ui_font_label(home) or "选择共用字体库",sub_item_table_func=function() return self:home_ui_font_face_menu() end},
         {text="微信读书字体",callback=function()
             self:_show_weread_fonts(function()
@@ -7253,6 +7278,8 @@ function Plugin:_show_miuread_menu(title,items,options)
     local dialog,err=ReaderListDialog.show{
         title=tostring(title or "觅阅"),
         subtitle=tostring(options.subtitle or ""),
+        large_subtitle=options.large_subtitle,
+        book_access=options.book_access,
         items=function() return self:_miuread_menu_rows(items,options) end,
         page_size=tonumber(options.page_size) or 7,
         actions=options.actions,initial_page=options.initial_page,on_page_change=options.on_page_change,
@@ -9668,7 +9695,7 @@ function Plugin:_home_show_full_shelf(title,rows,options)
     for _,row in ipairs(rows) do
         if UnifiedLibrary.canonical_source(row)=="weread" then weread_rows[#weread_rows+1]=row end
     end
-    self:_prepare_shelf_rows(weread_rows)
+    local prepared={}
     local prefs=self.store:preferences()
     local show_covers=self:_shelf_covers_enabled(prefs)
     if show_covers then self:_begin_cover_guard("home_all_books") end
@@ -9677,6 +9704,18 @@ function Plugin:_home_show_full_shelf(title,rows,options)
         view=FullShelfView.show{
             title=tostring(title or "全部书籍").." · "..tostring(#rows).."本",
             books=rows,
+            book_badge=function(book) return self:_book_access_badge(book) end,
+            prepare_books=function(first,last)
+                local visible={}
+                for index=first,last do
+                    local book=rows[index]
+                    if not prepared[index] and UnifiedLibrary.canonical_source(book)=="weread" then
+                        visible[#visible+1]=book
+                        prepared[index]=true
+                    end
+                end
+                if #visible>0 then self:_prepare_shelf_rows(visible) end
+            end,
             show_actions=options.show_actions==true,
             show_tabs=false,
             show_covers=show_covers,
@@ -9706,6 +9745,7 @@ function Plugin:_home_show_full_shelf(title,rows,options)
     end
     self:_clear_cover_guard()
     logger.warn("[MiuRead][Home] full shelf unavailable",tostring(view))
+    self:_prepare_shelf_rows(weread_rows)
     local items={}
     for _,book in ipairs(rows) do
         local row=book
@@ -10632,14 +10672,37 @@ function Plugin:_home_hold_book(book,anchor,primary_only)
             title="更多操作 · "..tostring(target.title or "书籍"),
             actions=more_actions,wide_last=(#more_actions%2==1)}
     end}
-    ActionSheet.show{
+    local access=require("miuread.book_access_display")
+    local display=unified_source=="weread" and access.is_book(target)
+    local view,quote
+    if display then view,quote=self:_book_access_view(target) end
+    local purchase={icon="library",label="用书币兑换",callback=function() self:_show_weread_bookcoins(target) end}
+    if view and view.can_buy and tonumber(target.payType) and self:logged_in() then
+        table.insert(actions,#actions,purchase)
+    end
+    if view and view.trial_sample and not available then actions[1].label="试读" end
+    local sheet=ActionSheet.show{
         anchor=anchor,
         preferred_direction="above",
         width_ratio=.72,
         title=tostring(target.title or "书籍"),
-        subtitle=subtitle,
+        subtitle=display and access.text(view,quote,not self:logged_in() and "登录后核对权益" or nil,self:logged_in()) or subtitle,
+        large_subtitle=display,book_access=display,
         actions=actions,wide_last=(#actions%2==1),
     }
+    if display and sheet and self:logged_in() then
+        self:_load_book_access(target,function(current,price,fallback)
+            local old_label=actions[1].label
+            if not available then actions[1].label=current.trial_sample and "试读" or (visited and "继续阅读" or "阅读") end
+            local changed=old_label~=actions[1].label
+            local index
+            for i,action in ipairs(actions) do if action==purchase then index=i;break end end
+            local offer=current.can_buy and price and price.price~=nil
+            if index and (not current.can_buy or (price and price.state=="unsupported")) then table.remove(actions,index);changed=true
+            elseif not index and offer then table.insert(actions,#actions,purchase);changed=true end
+            ActionSheet.set_subtitle(sheet,access.text(current,price,fallback),true,changed)
+        end)
+    end
     return true
 end
 
@@ -14640,6 +14703,14 @@ function Plugin:_toggle_online_comment_likes()
     return true
 end
 
+function Plugin:_toggle_comment_left_hand()
+    local p=self.store:preferences()
+    p.thoughts=p.thoughts or {}
+    p.thoughts.left_hand=p.thoughts.left_hand~=true
+    self:_save_ui_preferences(p,"comment_left_hand")
+    return true
+end
+
 function Plugin:_set_thoughts_enabled(enabled)
     enabled=enabled~=false
     local p=self.store:preferences(); p.thoughts=p.thoughts or {}
@@ -15295,6 +15366,10 @@ function Plugin:_show_reader_comment_settings(back_callback)
                     on_decrease_hold=self:_thought_font_size_value()>12 and function() self:_adjust_thought_font_size(-3) end or nil,
                     on_increase_hold=self:_thought_font_size_value()<48 and function() self:_adjust_thought_font_size(3) end or nil},
                 {kind="select",label="跟随正文字体",value=follow and "已开启" or "已关闭",value_bold=true,callback=function() self:_toggle_thought_follow_body_font() end},
+                {kind="select",label="左手翻页",value=prefs.left_hand and "左侧下一页" or "右侧下一页",
+                    callback=function() self:_toggle_comment_left_hand() end},
+                {kind="select",label="在线评论点赞",value=self:_online_comment_likes_enabled() and "已开启" or "已关闭",
+                    callback=function() self:_toggle_online_comment_likes() end},
             }
         end,
         preview_label="评论预览",
@@ -18400,7 +18475,8 @@ end
 
 function Plugin:_apply_weread_font(face,from_home,system_default)
     if from_home then
-        return self:_set_home_ui_font(system_default and "default" or "custom",face)
+        local shared=self:_home_preferences().ui_font_mode=="shared"
+        return self:_set_home_ui_font(system_default and not shared and "default" or "custom",face)
     end
     local font=self.ui and self.ui.font
     if not (face and font and type(font.onSetFont)=="function") then return false end
@@ -18409,6 +18485,17 @@ function Plugin:_apply_weread_font(face,from_home,system_default)
     if type(font.addToRecentlySelectedList)=="function" then font:addToRecentlySelectedList(face) end
     self:_remember_home_body_font()
     return true
+end
+
+function Plugin:_apply_shared_reader_font()
+    local ui=self.ui
+    local font=ui and ui.font
+    local home=self.store:preferences().home_ui or {}
+    if not font or type(font.onSetFont)~="function" or home.ui_font_mode~="shared" then return end
+    local face=self:_home_ui_font_name(home)
+    self._shared_font_reader=nil
+    if face and font.font_face~=face then font:onSetFont(face) end
+    self._shared_font_reader=ui
 end
 
 function Plugin:_show_weread_fonts(back_callback,from_home)
@@ -18434,7 +18521,7 @@ function Plugin:_show_weread_fonts(back_callback,from_home)
         local function using(face)
             if from_home then
                 local home=self:_home_preferences()
-                if face_index==1 then return home.ui_font_mode=="default" end
+                if face_index==1 and home.ui_font_mode~="shared" then return home.ui_font_mode=="default" end
                 return face and self:_home_ui_font_name(home)==face
             end
             return face and self:_reader_font_label()==face
@@ -20505,6 +20592,7 @@ function Plugin:_show_miuread_home_now(force_scan,from_refresh,quiet,refresh_kin
         shelf_subtabs={},
         shelf_title=self:_home_unified_section_title(active),
         shelf_books=selected_preview,
+        book_badge=function(book) return self:_book_access_badge(book) end,
         shelf_page=shelf_page,
         shelf_pages=shelf_pages,
         empty_text=selected.empty,
@@ -20591,6 +20679,7 @@ function Plugin:_show_miuread_home_now(force_scan,from_refresh,quiet,refresh_kin
     self._home_visible_metadata_targets=metadata_targets
     self._home_visible_cover_targets=cover_targets
     if options.skip_background~=true then
+        self:_schedule_book_access_account(selected_preview)
         if self:_home_library_filter_state(active).source=="local" then
             self:_home_schedule_local_identity_check(selected_preview)
         end
@@ -21228,15 +21317,16 @@ function Plugin:_zlibrary_run(key,label,operation,on_ready,timeout,on_error)
     return started,reason
 end
 
-function Plugin:_show_zlibrary_login()
+function Plugin:_show_zlibrary_login(draft)
     local Library=require("miuread.zlibrary_source")
     local MultiInputDialog=require("ui/widget/multiinputdialog")
     local previous=self.store:get("zlibrary_source",{}) or {}
+    draft=type(draft)=="table" and draft or {}
     local dialog
     dialog=MultiInputDialog:new{modal=true,title="登录 Z-Library",fields={
-        {description="HTTPS 服务地址",text=previous.origin or "",hint="https://"},
-        {description="邮箱",hint="账号邮箱"},
-        {description="密码",text_type="password"},
+        {description="HTTPS 服务地址",text=draft.address or previous.origin or "",hint="https://"},
+        {description="邮箱",text=draft.email or "",hint="账号邮箱"},
+        {description="密码",text=draft.password or "",text_type="password"},
     },buttons={{{text="取消",callback=function() UIManager:close(dialog) end},
         {text="登录",callback=function()
             local fields=dialog:getFields()
@@ -21245,12 +21335,15 @@ function Plugin:_show_zlibrary_login()
             if not address or email=="" or fields[3]=="" then
                 return self:info("请填写 HTTPS 服务地址、邮箱和密码。")
             end
+            local retry={address=address,email=email,password=fields[3]}
             UIManager:close(dialog)
             self:_zlibrary_run("login","正在登录…",function(http)
-                return Library.login(http,address,email,fields[3])
+                return Library.login(http,address,email,retry.password)
             end,function(session)
                 self.store:set("zlibrary_source",session)
                 self:show_zlibrary()
+            end,nil,function()
+                self:_show_zlibrary_login(retry)
             end)
         end}}}}
     UIManager:show(dialog)
@@ -21448,6 +21541,9 @@ function Plugin:search(q,on_back)
         local data=payload.value or payload
         local items,page={},1
         local function show_results()
+            for _,item in ipairs(items) do
+                if item.book then item.post_text=self:_book_access_badge(item.book) or item.book.author end
+            end
             return self:_show_miuread_menu("微信读书 · "..q,items,{
                 initial_page=page,on_page_change=function(number) page=number end,on_back=on_back,
                 actions={{label="修改搜索",callback=function() self:search_dialog("搜索微信读书",on_back,q) end}},
@@ -21456,7 +21552,7 @@ function Plugin:search(q,on_back)
         local function add(r)
             local b=normalize(r)
             if b.bookId~="" then
-                items[#items+1]={text=b.title,post_text=b.author,callback=function() self:book_menu(b,show_results) end}
+                items[#items+1]={text=b.title,book=b,callback=function() self:book_menu(b,show_results) end}
             end
         end
         for _,g in ipairs(data.results or data.books or {}) do
@@ -22070,13 +22166,18 @@ function Plugin:book_menu(b,back_callback)
     local original=type(b)=="table" and b or {}
     b=U.merge(original,normalize(original))
     if Protocol.is_mp_account(b.bookId) then self:mp_account(b); return end
+    local access=require("miuread.book_access_display")
+    local display=access.is_book(b)
+    local view,quote
+    if display then view,quote=self:_book_access_view(b) end
     local items={}
     local preferred=self:_preferred_record(b.bookId)
     if preferred and preferred.file and U.file_exists(preferred.file) then
         local label="继续阅读"
         items[#items+1]={text=label,callback=function() self:open_file(preferred.file) end}
     else
-        items[#items+1]={text="阅读",callback=function() self:_open_eink_book_online(b) end}
+        items[#items+1]={text=view and view.trial_sample and "试读" or "阅读",
+            callback=function() self:_open_eink_book_online(b) end}
     end
     local clean_context=self:_home_variant_download_context(b.bookId,false)
     local clean_action=self:_home_variant_download_action(b,false,clean_context)
@@ -22109,37 +22210,50 @@ function Plugin:book_menu(b,back_callback)
     if shelf and shelf.present and back_callback then
         table.insert(items,2,{text="已加入书架",enabled=false,readonly_label=true})
     end
-    local function more_items()
+    local purchase={text="用书币兑换",callback=function()
+        self:_show_weread_bookcoins(b,nil,function() self:book_menu(b,back_callback) end)
+    end}
+    if view and view.can_buy and tonumber(b.payType) and self:logged_in() then
+        table.insert(items,math.min(4,#items+1),purchase)
+    end
+    items[#items+1]={text="更多",sub_item_table_func=function()
         local more={}
         if shelf and shelf.present and not shelf.pending then more[#more+1]=shelf end
         if not require("miuread.eink_pdf").is_book(b) and not (preferred and preferred.document_format=="pdf") then
             more[#more+1]={text="按章节下载",callback=function() self:chapters(b) end}
-            local notes_action=self:_home_variant_download_action(b,true)
-            more[#more+1]={text=notes_action.label,icon_key=notes_action.icon,callback=notes_action.callback}
+            local notes=self:_home_variant_download_action(b,true)
+            more[#more+1]={text=notes.label,icon_key=notes.icon,callback=notes.callback}
         end
-        if shelf and shelf.present then
-            more[#more+1]={text="移动到分组",callback=function() self:_move_weread_book_to_group(b) end}
-        end
+        if shelf and shelf.present then more[#more+1]={text="移动到分组",callback=function() self:_move_weread_book_to_group(b) end} end
         if self:_has_range_variant(b.bookId) then
             more[#more+1]={text="扩展已有章节",sub_item_table_func=function() return self:range_extend_menu(b) end}
         end
         if not clean_context.installed and self.book_delete_service:summary(tostring(b.bookId)).has_local==true then
             more[#more+1]={text="本机文件",callback=function() BookLocalFilesDialog.open_generated(self,tostring(b.bookId)) end}
         end
-        if not is_mp then
-            more[#more+1]={text="相似推荐",callback=function()
-                storefront.similar(self,b,function() self:book_menu(b,back_callback) end)
-            end}
-        end
-        local finished_action=self:_finished_status_action(b)
-        if finished_action then more[#more+1]=finished_action end
+        if not is_mp then more[#more+1]={text="相似推荐",callback=function()
+            storefront.similar(self,b,function() self:book_menu(b,back_callback) end)
+        end} end
+        local finished=self:_finished_status_action(b)
+        if finished then more[#more+1]=finished end
         return more
-    end
-    if not is_mp then
-        items[#items+1]={text="更多",sub_item_table_func=more_items}
-    else
-        local more=more_items()
-        if #more>0 then items[#items+1]={text="更多",sub_item_table_func=function() return more end} end
+    end}
+    if display then
+        local dialog=self:_show_miuread_menu(b.title,items,{on_back=back_callback,large_subtitle=true,book_access=true,
+            subtitle=access.text(view,quote,not self:logged_in() and "登录后核对权益" or nil,self:logged_in())})
+        if dialog and self:logged_in() then
+            self:_load_book_access(b,function(current,price,fallback)
+                if items[1].text~="继续阅读" then items[1].text=current.trial_sample and "试读" or "阅读" end
+                local index
+                for i,item in ipairs(items) do if item==purchase then index=i;break end end
+                if index and (not current.can_buy or (price and price.state=="unsupported")) then table.remove(items,index)
+                elseif not index and current.can_buy and price and price.price then
+                    table.insert(items,math.min(4,#items),purchase)
+                end
+                ReaderListDialog.set_subtitle(dialog,access.text(current,price,fallback),true)
+            end)
+        end
+        return dialog
     end
     if back_callback then return self:_show_miuread_menu(b.title,items,{on_back=back_callback}) end
     return self:list(b.title,items)
@@ -22163,6 +22277,9 @@ function Plugin:book_details(b,back_callback)
         end},
     }
     if not Protocol.is_mp(id) then
+        if self:logged_in() and id:match("^%d+$") and require("miuread.eink_bookcoins").can_offer(b) then
+            table.insert(rows,2,{text="用书币兑换",callback=function() self:_show_weread_bookcoins(b) end})
+        end
         rows[#rows+1]={text="推荐值",post_text=rating or "联网查看",callback=fetch_online}
         rows[#rows+1]={text="书评",callback=function() self:_show_eink_book_reviews(id) end}
     end
@@ -22738,6 +22855,170 @@ function Plugin:_restore_download_after_chapter(previous)
     else self.store:clear_download_state() end
 end
 
+function Plugin:_book_access_cache()
+    local auth=self.store:auth()
+    local owner=tostring((auth.account or {}).vid or "")
+    local session=tostring(auth.login_session_id or "")
+    local state=self._book_access_display
+    if not state or state.owner~=owner or state.session~=session then
+        state={owner=owner,session=session,download_owner=DownloadDatabase.account_key(self.store),books={},order={}}
+        self._book_access_display=state
+    end
+    return state
+end
+
+function Plugin:_book_access_view(book)
+    local access=require("miuread.book_access_display")
+    if not access.is_book(book) then return end
+    local state=self:_book_access_cache()
+    local now=os.time()
+    local row=state.books[tostring(book.bookId or book.book_id)]
+    local member=state.account and state.account.member
+    if not member and state.owner~="" and state.session~="" then
+        local saved=(self.store:get("download_entitlement_accounts",{}) or {})[state.download_owner]
+        if saved and (tonumber(saved.member_until) or 0)>now then
+            local remaining=saved.member_until-now
+            local paid=math.max(0,(tonumber(saved.paid_until) or 0)-now)
+            member={remaining=remaining,expires=saved.member_until,
+                paying=paid>0,paid_remaining=paid,trial_remaining=math.max(0,remaining-paid),observed_at=now}
+        end
+    end
+    local view=access.describe(row and row.book or book,member,row and row.tips,now,row~=nil)
+    local quote=row and now-row.checked_at<60 and row.quote or nil
+    return view,quote
+end
+
+function Plugin:_book_access_badge(book)
+    local view=self:_book_access_view(book)
+    return view and view.badge
+end
+
+function Plugin:_schedule_book_access_account(books)
+    if not self:logged_in() or not self.interactive_network_async or not self.interactive_network_async:available() then return end
+    local state=self:_book_access_cache()
+    local access=require("miuread.book_access_display")
+    local needs_account=false
+    for _,book in ipairs(books) do
+        if access.is_book(book) then
+            local badge=self:_book_access_badge(book)
+            if badge=="支持会员" or badge=="付费专享" then needs_account=true;break end
+        end
+    end
+    local now=os.time()
+    if not needs_account or state.scheduled or now-(state.account_at or 0)<60
+        or now-(state.attempted_at or 0)<60 then return end
+    state.scheduled=true
+    UIManager:scheduleIn(1.5,function()
+        state.scheduled=nil
+        if self:_book_access_cache()~=state or not HomeView.is_shown() or self:_active_reader_ui()
+            or self._interactive_network_key then return end
+        state.attempted_at=os.time()
+        self:_fetch_eink_display("book-access-account","阅读权益",function(api)
+            local raw=api:_native({}):membership_summary({timeout={3,5},no_auth_recovery=true})
+            if raw.remainTime==nil and raw.permanent==nil then return nil end
+            local member=require("miuread.eink_entitlements").summary(raw,os.time())
+            member.observed_at=os.time()
+            return member
+        end,{},function(member)
+            if not member or self:_book_access_cache()~=state then return end
+            state.account=state.account or {}
+            state.account.member=member
+            state.account_at=member.observed_at
+            local widget=HomeView.current()
+            for _,book in ipairs(widget and widget.opts and widget.opts.shelf_books or {}) do
+                if access.is_book(book) then HomeView.update_book(tostring(book.bookId or book.book_id)) end
+            end
+        end,false,function() end,{silent=true,timeout=12})
+    end)
+end
+
+function Plugin:_invalidate_book_access(book)
+    local state=self:_book_access_cache()
+    state.account=nil
+    state.account_at=nil
+    for _,row in pairs(state.books) do row.quote=nil;row.checked_at=0 end
+    if book then
+        local id=tostring(book.bookId or book.book_id)
+        local row=state.books[id]
+        if row then row.book.paid=true
+        else
+            if #state.order>=48 then state.books[table.remove(state.order,1)]=nil end
+            state.order[#state.order+1]=id
+            state.books[id]={book={bookId=id,paid=true},checked_at=0}
+        end
+        if HomeView.is_shown() then HomeView.update_book(id) end
+    end
+end
+
+function Plugin:_load_book_access(book,update)
+    local access=require("miuread.book_access_display")
+    if not access.is_book(book) or not self:logged_in() then return false end
+    local id=tostring(book.bookId or book.book_id)
+    local state=self:_book_access_cache()
+    local now=os.time()
+    local row=state.books[id]
+    if row and now-row.checked_at<60 and (not row.quote or state.account~=nil) then
+        update(self:_book_access_view(book))
+        return true
+    end
+    local function unavailable(reason)
+        local view,quote=self:_book_access_view(book)
+        update(view,quote,reason=="offline" and "联网后核对权益和书价" or nil)
+    end
+    if self._interactive_network_key then
+        if self._interactive_network_key:match("^book%-access:") then
+            self:_cancel_interactive_network("book selection changed")
+        else
+            unavailable()
+            return false
+        end
+    end
+    local account=state.account_at and now-state.account_at<60 and state.account or nil
+    local started,reason=self:_fetch_eink_display("book-access:"..id,"书籍权益",function(api)
+        return access.load(api:_native({}),id,account)
+    end,{},function(result)
+        if self:_book_access_cache()~=state then return end
+        state.account=result.account
+        state.account_at=account and state.account_at or result.checked_at
+        if not state.books[id] then
+            if #state.order>=48 then state.books[table.remove(state.order,1)]=nil end
+            state.order[#state.order+1]=id
+        end
+        state.books[id]=result
+        if HomeView.is_shown() then HomeView.update_book(id) end
+        update(self:_book_access_view(book))
+    end,false,unavailable,{silent=true,timeout=22,on_cancel=unavailable})
+    if not started then unavailable(reason) end
+    return started
+end
+
+function Plugin:_can_preview_bookcoins(book)
+    return self:logged_in() and require("miuread.eink_bookcoins").can_offer(book)
+end
+
+function Plugin:_load_bookcoin_preview(book,chapter_uid,update)
+    local id=tostring(book.bookId or book.book_id or "")
+    local uid=tostring(chapter_uid or "")
+    if self._interactive_network_key then
+        if self._interactive_network_key:find("^bookcoin%-preview:") then
+            self:_cancel_interactive_network("book selection changed")
+        else
+            update("书价和余额暂未取得")
+            return false
+        end
+    end
+    local coins=require("miuread.eink_bookcoins")
+    local function unavailable() update("书价和余额暂未取得") end
+    local started,reason=self:_fetch_eink_display("bookcoin-preview:"..id..":"..uid,"书价和余额",function(api)
+        return coins.preview(api:_native({}),id,uid)
+    end,{},function(quote) update(coins.preview_text(quote)) end,false,unavailable,
+    {silent=true,timeout=20,on_cancel=unavailable})
+    if not started then
+        if reason=="offline" then update("联网后查看书价和余额") else unavailable() end
+    end
+    return started
+end
+
 function Plugin:_show_weread_bookcoins(book,chapter_uid,on_owned)
     local id=tostring(book.bookId or book.book_id or "")
     local uid=tostring(chapter_uid or "")
@@ -22762,13 +23043,32 @@ function Plugin:_show_weread_bookcoins(book,chapter_uid,on_owned)
         return coins.quote(require("miuread.eink_client").new(api.http,api.store),id,uid)
     end
     local function quote() self:_show_weread_bookcoins(book,uid,on_owned) end
+    local function coins_text(value)
+        return value and string.format("%.2f 书币",value/100) or "暂未取得"
+    end
     local function show(result)
         if result.state=="owned" then
-            self:toast("已确认微信读书阅读权益",2)
+            self:_invalidate_book_access((uid=="" or result.whole==true) and book or nil)
+            local message=result.debited and string.format("购买成功，已扣除 %.2f 书币",result.debited/100)
+                or "已确认微信读书阅读权益"
+            message=message.."\n账户书币余额 "..coins_text(result.balance)
+            self:toast(message,3)
             if on_owned then on_owned() end
         elseif result.state=="insufficient" then
-            ActionSheet.show{title="可用书币不足",subtitle="请在手机微信读书处理，完成后回来刷新权益。",
-                actions={{label="刷新权益",callback=quote}}}
+            local function readout(text,value)
+                return {text=text,post_text=coins_text(value),enabled=false,readonly_label=true}
+            end
+            local rows={
+                readout(result.scope=="chapter" and "本章价格" or "整本价格",result.price),
+                readout("账户书币余额",result.balance),
+            }
+            if result.available~=result.balance then rows[#rows+1]=readout("本次可用书币",result.available) end
+            if result.price and result.available and result.available<result.price then
+                rows[#rows+1]=readout("还差",result.price-result.available)
+            end
+            rows[#rows+1]={text="请在手机微信读书处理",enabled=false,readonly_label=true}
+            rows[#rows+1]={text="刷新价格和余额",callback=quote}
+            return self:_show_miuread_menu("可用书币不足",rows,{subtitle=result.book_title or book.title,page_size=6})
         elseif result.state=="changed" then
             ActionSheet.show{title="价格或权益已更新",actions={{label="重新查看",callback=quote}}}
         elseif result.state=="pending" then
@@ -22786,7 +23086,7 @@ function Plugin:_show_weread_bookcoins(book,chapter_uid,on_owned)
     local old=pending_orders()[pending_key]
     if old then
         return self:_fetch_eink_display("verify-bookcoins:"..id,"核对权益",function(api,order)
-            return coins.verify(require("miuread.eink_client").new(api.http,api.store),order)
+            return coins.verify(require("miuread.eink_client").new(api.http,api.store),order,true)
         end,{old},function(result)
             if result.state=="owned" then
                 save(nil)
@@ -22799,9 +23099,12 @@ function Plugin:_show_weread_bookcoins(book,chapter_uid,on_owned)
     return self:_fetch_eink_display("quote-bookcoins:"..id,"用书币兑换",lookup,{},function(order)
         if order.state~="ready" then return show(order) end
         local scope=order.scope=="chapter" and ("章节 · "..tostring(order.title or uid)) or "整本"
+        local lines={"《"..order.book_title.."》",scope,"",
+            "价格 "..coins_text(order.price),"账户书币余额 "..coins_text(order.balance)}
+        if order.available~=order.balance then lines[#lines+1]="本次可用书币 "..coins_text(order.available) end
+        lines[#lines+1]="预计购买后余额 "..coins_text(order.balance-order.price)
         UIManager:show(ConfirmBox:new{
-            text=string.format("《%s》\n%s\n需要 %.2f 书币，可用 %.2f 书币",
-                order.book_title,scope,order.price/100,order.available/100),
+            text=table.concat(lines,"\n"),
             ok_text="确认兑换",
             ok_callback=function()
                 if self.store:auth().login_session_id~=auth.login_session_id
@@ -22874,14 +23177,23 @@ function Plugin:_show_weread_locked_chapter(runtime)
                 self:info("请在手机微信读书开通会员，然后返回重新加载本章。")
             end}
         end
-        if not state.already_paid and id:match("^%d+$") then
+        local preview=not state.already_paid and id:match("^%d+$")
+        if preview then
             actions[#actions+1]={label="用书币兑换",callback=function()
                 if current() then self:_show_weread_bookcoins(book,uid,resume) end
             end}
         end
         actions[#actions+1]={label="刷新权益并打开本章",callback=resume}
-        return ActionSheet.show{title="当前章节需要阅读权限",subtitle=title,
+        local sheet=ActionSheet.show{title="当前章节需要阅读权限",
+            subtitle=preview and require("miuread.eink_bookcoins").preview_text() or title,
+            large_subtitle=preview~=nil and preview~=false,
             actions=actions,footer_action={label="返回",callback=function() end}}
+        if preview and sheet then
+            self:_load_bookcoin_preview(book,uid,function(text)
+                ActionSheet.set_subtitle(sheet,text or title,text~=nil)
+            end)
+        end
+        return sheet
     end,nil,function(err)
         if not current() then return end
         local detail=Http.is_auth_error(err) and "请在账户页检查微信读书登录状态。"
@@ -33442,7 +33754,7 @@ function Plugin:_toggle_online_review_like(request,callback)
         local child_store=interactive_child_store(auth,data_dir,temp_dir,api_mode)
         local child_http=HttpChild:new(child_store)
         local child_reader=ReaderChild:new(child_http,child_store)
-        local child_api=ApiChild:new(child_http,child_store,child_reader):scope()
+        local child_api=ApiChild:new(child_http,child_store,child_reader):for_channel("eink"):scope()
         local is_liked=known_is_liked
         local likes=cached_likes
         if is_liked==nil then
@@ -33575,6 +33887,18 @@ function Plugin:_open_thought_info(info,generation)
             self.store,info.book_id,info.chapter_uid,info.range,group,token
         )
         local like_state_signature={}
+        local reply_counts=require("miuread.review_replies").cached_counts(self.store,
+            tostring(((self.store:auth() or {}).account or {}).vid or ""),info.book_id,comments or {})
+        if next(reply_counts) then
+            comments=U.copy(comments)
+            for _,row in ipairs(comments) do
+                local reply_count=reply_counts[tostring(row.review_id or "")]
+                if row.reply_count==nil and reply_count~=nil then
+                    row.reply_count=reply_count
+                    like_state_signature[#like_state_signature+1]="replies:"..tostring(row.review_id)..":"..reply_count
+                end
+            end
+        end
         if prefs.online_likes==true then
             local states=self:_online_like_state_cache()
             local shared_comments=comments
@@ -33635,6 +33959,7 @@ function Plugin:_open_thought_info(info,generation)
             toggle_favorite_callback=favorite_callbacks.toggle_favorite,
             copy_callback=favorite_callbacks.copy,
             online_likes_enabled=prefs.online_likes==true,
+            left_hand=prefs.left_hand==true,
             on_manage_own=function(comment)
                 if self.ui and self.ui.document==document then
                     self:_show_personal_thought(info.book_id,comment.note)
@@ -33843,6 +34168,8 @@ function Plugin:_fetch_in_text_comment(info,more,popup_page,done)
         if page~=self:_reader_current_page() or generation~=self._thought_popup_generation
             or not self:_thoughts_enabled() or (more and not self._thought_popup) then return end
         if not payload or not payload.request_ok then
+            logger.warn("[MiuRead][CommentRange] failed","book=",book_id,"chapter=",uid,"range=",range,
+                "reason=",U.redact_url(U.first_line(payload and payload.error or (reply and reply.error) or "worker failed",160)))
             self:toast(more and "更多想法加载失败，可再次点击重试" or "想法加载失败，点虚线可重试",3)
             return
         end
@@ -33937,6 +34264,10 @@ function Plugin:_schedule_current_comment_marks(scope,cached,record)
             if result and result.auth_changed then self:_apply_interactive_auth{auth=result.auth,changed=true} end
             if result and result.request_ok and self.ui and self.ui.document==document then
                 self:_schedule_comment_overlay_refresh(true)
+            elseif not result or not result.request_ok then
+                if self._comment_overlay_chapter==key then self._comment_overlay_chapter=nil end
+                logger.warn("[MiuRead][CommentMarks] failed","book=",book_id,"chapter=",uid,
+                    "reason=",U.redact_url(U.first_line(result and result.error or (reply and reply.error) or "worker failed",160)))
             end
         end,50)
         if not started then self._current_comment_marks=nil end
@@ -34355,6 +34686,11 @@ function Plugin:_refresh_current_comment_overlay(force)
         logger.info("[MiuRead][CommentOverlay] projected","chapter=",scope.chapter_uid,
             "matched=",tostring(stats and stats.matched or 0),
             "unmatched=",tostring(stats and stats.unmatched or 0))
+        if #groups>0 and (not records or #records==0)
+            and not require("miuread.eink_comment_source").exists(self.store,scope.book_id,scope.chapter_uid,
+                tonumber(context.record.progress_source_book_version)) then
+            self._comment_overlay_chapter=nil
+        end
         if changed then UIManager:setDirty(self.ui,"ui") end
     end
     self._comment_projection_task=work
@@ -34387,6 +34723,15 @@ function Plugin:_schedule_comment_overlay_refresh(force)
 end
 
 function Plugin:onUpdatePos()
+    if self._shared_font_reader==self.ui and self.ui and self.ui.font then
+        local home=self.store:preferences().home_ui or {}
+        local face=self.ui.font.font_face
+        if home.ui_font_mode=="shared" and type(face)=="string" and face~="" and face~=home.ui_font_face then
+            local editable,prefs=self:_home_preferences()
+            editable.ui_font_face=face
+            self:_save_home_preferences(editable,prefs)
+        end
+    end
     if self._comment_overlay then self._comment_overlay:invalidate() end
     if self._personal_thought_overlay then self._personal_thought_overlay:invalidate() end
 end
@@ -35237,6 +35582,7 @@ function Plugin:onReaderReady()
     local had_candidate,preserve_session=self:_reader_rebuild_ready_state()
     if continuous_switch then preserve_session=true end
     self:_reader_session_classify_ready(ready_path,preserve_session)
+    if self.ui and self.ui.font then self:_apply_shared_reader_font() end
     self:_cancel_reader_close_settle("reader ready")
     if READER_CLOSE.state~="idle" then
         self:_clear_reader_return(READER_CLOSE.generation,"reader ready cancelled stale return")

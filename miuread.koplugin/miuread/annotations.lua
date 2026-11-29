@@ -131,6 +131,7 @@ local function review_texts(group,yield_check)
             local author_name = scalar_str(rawget(author, "nick") or rawget(author, "name") or rawget(r, "authorName"))
             local key = review_id
             if key == "" then key = content .. "\0" .. author_name end
+            local replies=tonumber(rawget(page,"commentsCount") or rawget(r,"commentsCount"))
             return {
                 key = key,
                 content = content,
@@ -139,6 +140,7 @@ local function review_texts(group,yield_check)
                 author = author_name,
                 author_vid = scalar_str(rawget(author,"vid") or rawget(author,"userVid") or rawget(r,"userVid")),
                 likes = tonumber(rawget(page, "likesCount") or rawget(r, "likesCount") or 0) or 0,
+                reply_count = replies and replies>=0 and replies%1==0 and replies or nil,
                 review_id = review_id,
             }
         end)
@@ -173,7 +175,8 @@ function Annotations:fetch_range(book_id,uid,range,viewer,cursor)
     local reviews,seen={},{}
     local ignored,matched,next_cursor=false,false,0
     for _,group in ipairs(payload.reviews) do
-        if range_key(group)==range then
+        local start_offset,end_offset,point_offset=Range.parse(range_key(group))
+        if start_offset==first and end_offset==last and not point_offset then
             if matched then return nil,"想法响应包含重复段落" end
             matched=true
             if group.hasMore==true or tonumber(group.hasMore)==1 then
@@ -967,7 +970,7 @@ function Annotations:apply(html, data, coord_html, options)
 end
 
 local CACHE_UNDERLINE_FIELDS={"range","markRange","bookmarkRange","markText","bookmarkText","rangeText","abstract","text","content"}
-local CACHE_REVIEW_FIELDS={"content","abstract","created","author","likes","review_id"}
+local CACHE_REVIEW_FIELDS={"content","abstract","created","author","likes","review_id","reply_count"}
 
 local function safe_scalar_copy(source,fields)
     local out={}

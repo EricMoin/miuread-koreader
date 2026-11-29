@@ -89,8 +89,8 @@ function M:translation_member_summary()
     if value.isPaying==nil then error("E-Ink 会员响应不完整",0) end
     return value
 end
-function M:membership_summary()
-    return self:request("GET","/pay/memberCardSummary",{pf="android",snapshot=0,source="reader"},"account")
+function M:membership_summary(options)
+    return self:request("GET","/pay/memberCardSummary",{pf="android",snapshot=0,source="reader"},"account",options)
 end
 function M:account_overview()
     local result={}

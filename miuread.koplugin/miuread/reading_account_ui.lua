@@ -33,8 +33,8 @@ end
 
 function M.rewards(plugin,view,week,row,choice)
     local claim=choice~=nil
-    local function unavailable(message)
-        view:set_rewards{error=message}
+    local function unavailable(message,balance)
+        view:set_rewards{error=message,balance_text=Rewards.balance_text(balance)}
     end
     if not plugin:logged_in() then
         unavailable("请先在「账户」扫码登录微信读书")
@@ -50,20 +50,29 @@ function M.rewards(plugin,view,week,row,choice)
     local started,reason=plugin:_fetch_eink_display(claim and "weekly-reward-claim" or "weekly-rewards",
         "本周奖励",function(api)
             local client=api:_native({})
-            local result=claim and Rewards.claim(client,row.id,choice.kind,choice.quantity)
-                or {model=Rewards.query(client)}
-            if result.model then
-                local ok,balance=pcall(Rewards.balance,client)
-                if ok then result.balance=balance end
-            end
+            local ok,result=pcall(function()
+                if claim then return Rewards.claim(client,row.id,choice.kind,choice.quantity) end
+                return {model=Rewards.query(client)}
+            end)
+            if not ok then result={request_error=tostring(result)} end
+            local balance_ok,balance=pcall(Rewards.balance,client)
+            if balance_ok then result.balance=balance end
             return result
         end,{},function(result)
+            if result.request_error and not claim then
+                unavailable(plugin:_friendly_remote_error(result.request_error,"本周奖励"),result.balance)
+                return
+            end
             if result.state=="unconfirmed" or not result.model then
-                unavailable("领取结果待确认，请重新获取本周奖励")
+                unavailable("领取结果待确认，请重新获取本周奖励",result.balance)
                 return
             end
             local data=Rewards.presentation(result.model,result.balance,week)
             if result.state=="changed" then data.notice="奖励状态已更新，请重新选择" end
+            if result.state=="received" then
+                plugin:_invalidate_book_access()
+                data.notice="领取成功"
+            end
             view:set_rewards(data)
         end,claim,failed,{silent=true,on_cancel=function() failed("奖励请求已中断") end})
     if not started then

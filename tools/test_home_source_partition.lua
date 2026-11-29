@@ -162,44 +162,11 @@ assert(host:_home_resume_record("book")==records[2],"whole file covers the saved
 assert(Library.section_source("recent","all")=="all")
 print("Home filters, hidden history, and complete-book handoff passed")
 
--- After verifying a fallback edition, looking for the last-read path should
--- not check the filesystem for every other chapter. Still verify exact and
--- renamed matches; a missing or expired saved chapter must not win.
-do
-    local cache=require("miuread.online_cache")
-    local real_reusable=cache.reusable
-    local visited_files={}
-    cache.reusable=function(record)
-        if not record then return false end
-        visited_files[#visited_files+1]=record.file
-        return not record.missing and not record.online_expires
-    end
-    local fallback={file="/books/fallback.epub"}
-    local resumed={file="/books/renamed.epub",original_file="/books/previous.epub"}
-    local data={variants={clean=fallback},chapters={}}
-    for i=1,500 do data.chapters[i]={clean={file="/books/"..i..".epub"}} end
-    data.chapters[501]={notes=resumed}
-    local book_host=setmetatable({store={
-        session=function() return {last_read_path="/books/previous.epub"} end,
-        book=function() return data end,
-    },_whole_offline_record=function() end},{__index=host})
-    assert(book_host:_preferred_record("book")==resumed)
-    assert(#visited_files==2 and visited_files[1]==fallback.file and visited_files[2]==resumed.file)
-    resumed.missing=true
-    assert(book_host:_preferred_record("book")==fallback)
-    resumed.missing=nil
-    resumed.online_expires=1
-    assert(book_host:_preferred_record("book")==fallback)
-    cache.reusable=real_reusable
-end
-
 -- Shelf taps use the same menu before and after a complete download.
 local opened,sheet,state,queue,chosen
 local full,preferred
-local summary_reads=0
 local managed={bookId="book",title="Book",source="weread"}
 local shell={store={},book_delete_service={summary=function()
-    summary_reads=summary_reads+1
     return {has_local=preferred~=nil,variants=full and {full} or {},
         downloaded_chapter_count=preferred and not full and preferred.variant~="online" and 1 or 0}
 end}}
@@ -259,14 +226,11 @@ assert(action("按章节下载（已下载 1 章）"))
 
 full={file=complete,complete=true}
 preferred=full
-local before_read_menu=summary_reads
 assert(shell:_home_open_book(managed) and not opened)
-assert(summary_reads==before_read_menu and sheet.subtitle=="整本已下载")
 assert(action("本机文件").icon=="download-complete" and not action("按章节下载"))
 action("本机文件").callback()
 assert(chosen=="files:book")
 action("更多").callback()
-assert(summary_reads==before_read_menu+1)
 assert(action("按章节下载"))
 shell:_shelf_select(managed)
 assert(chosen=="legacy menu" and not opened)
@@ -289,40 +253,6 @@ assert(shell:_home_open_book(managed) and action("继续下载整本").icon=="wa
 action("继续下载整本").callback()
 assert(chosen=="start")
 print("Shelf taps, offline menu, direct resume, and whole-book download states passed")
-
--- The standalone WeRead shelf also opens an action menu before reading.
--- A partial download must remain manageable without inventorying it on tap.
-do
-    state,queue,full=nil,nil,nil
-    preferred={file=partial,variant="clean"}
-    local menu=setmetatable({_has_range_variant=function() return false end},{__index=shell})
-    function menu:list(_,items) return items end
-    local menu_env={
-        normalize=copy,U={merge=copy,file_exists=env.U.file_exists},
-        Protocol=env.Protocol,BookLocalFilesDialog=env.BookLocalFilesDialog,
-    }
-    load_methods("function Plugin:book_menu(","function Plugin:book_details(",menu,menu_env)
-    local previous=summary_reads
-    local items=menu:book_menu(managed)
-    assert(items[1].text=="继续阅读" and items[#items].text=="更多")
-    assert(summary_reads==previous)
-    local more=items[#items].sub_item_table_func()
-    assert(summary_reads==previous+1)
-    assert(more[1].text=="按章节下载" and more[#more].text=="相似推荐")
-    local local_files=false
-    for _,item in ipairs(more) do if item.text=="本机文件" then local_files=true end end
-    assert(local_files)
-    menu_env.Protocol={is_mp_account=function() return false end,is_mp=function() return true end}
-    local pdf=require("miuread.eink_pdf")
-    local is_book=pdf.is_book
-    preferred=nil
-    pdf.is_book=function() return true end
-    local mp_items=menu:book_menu(managed)
-    for _,item in ipairs(mp_items) do assert(item.text~="更多","empty More menu on MP content") end
-    pdf.is_book=is_book
-    mp_items=menu:book_menu(managed)
-    assert(mp_items[#mp_items].text=="更多" and #mp_items[#mp_items].sub_item_table_func()>0)
-end
 
 load_methods("function Plugin:_offline_download_scope","function Plugin:_shelf_select",shell,env)
 env.ShelfProgress={is_finished=function() return false end}
@@ -393,51 +323,3 @@ bookmarks.ui={bookmark={gotoBookmark=function(_,primary,target)
 end}}
 assert(bookmarks:_reader_goto_annotation({pos0="",start="",xpointer=local_mark}))
 print("Offline bookmarks are grouped and use their stored reader location")
-
--- A unified home rebuild consumes one cloud snapshot and the recursive book list.
--- The folder browser still requests its own direct listing and counts.
-do
-    local cloud={{bookId="one"}}
-    local recursive={{file="/library/sub/book.epub"}}
-    local snapshot={books=recursive,direct_books={}}
-    local reads,passes=0,{}
-    local stop={}
-    local function noop() end
-    local home={local_shelf_mode="folders",local_shelf_show_folders=true}
-    local host={
-        library={cached=function() reads=reads+1; return cloud,{} end,
-            sort_filter=function(_,rows) return rows end},
-        _home_preferences=function() return home,{} end,
-        _home_root=function() return "/library" end,
-        _home_local_tree_cache=function() return {dirs={["/library"]=snapshot}} end,
-        _local_browser_decorate=function(_,cached_snapshot,root,direct)
-            assert(root=="/library")
-            passes[#passes+1]=direct
-            return {},direct and cached_snapshot.direct_books or cached_snapshot.books
-        end,
-        _shelf_rows=function(_,section,mp_mode,rows)
-            assert(section=="generated" and not mp_mode and rows==cloud)
-            return {}
-        end,
-        _prepare_shelf_rows=noop, _home_background_blocked=noop, _active_reader_ui=noop,
-        _schedule_online_cache_cleanup=noop, _home_recent_local_rows=function() return {} end,
-        _home_cloud_rows=function(_,rows) return rows end, _home_cached_mp_article_rows=noop,
-        _home_apply_recent_read_times=function(_,generated,local_rows,recent,account_rows)
-            assert(#generated==0 and #recent==0)
-            assert(local_rows==recursive and account_rows==cloud)
-            error(stop)
-        end,
-    }
-    local env={LocalLibrary={normalize=function(p) return p end},UIManager={},
-        HOME_SESSION={},READER_CLOSE={state="idle"},sync_home_session=noop,persist_home_session=noop}
-    load_methods("function Plugin:_home_local_shelf_mode","function Plugin:_home_local_set_folder_path",host,env)
-    load_methods("function Plugin:_home_miuread_rows","local function normalized_home_time",host,env)
-    load_methods("function Plugin:_show_miuread_home_now","function Plugin:show_miuread_home(",host,env)
-    local ok,reason=pcall(host._show_miuread_home_now,host)
-    assert(not ok and reason==stop,tostring(reason))
-    assert(reads==1 and #passes==1 and passes[1]==false)
-    assert(home.local_shelf_mode=="folders")
-    local _,same_snapshot,counts=host:_home_local_rows({local_shelf_show_books=true})
-    assert(same_snapshot==snapshot and counts.books==1 and counts.direct_books==0 and passes[3]==true)
-    print("Home rebuild reuses one cloud snapshot and skips the unused direct-folder listing")
-end

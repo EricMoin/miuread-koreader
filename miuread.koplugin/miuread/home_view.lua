@@ -854,7 +854,7 @@ local function shelf_cover_target_size(width, height, oversample)
     return math.max(1,math.floor(cover_w*scale+.5)),math.max(1,math.floor(cover_h*scale+.5))
 end
 
-local function shelf_book_card(book, width, height, callback, hold_callback, show_cover)
+local function shelf_book_card(book, width, height, callback, hold_callback, show_cover, access_badge)
     if book and (book.local_folder==true or book.kind=="folder") then
         return shelf_folder_card(book,width,height,callback)
     end
@@ -900,7 +900,7 @@ local function shelf_book_card(book, width, height, callback, hold_callback, sho
                 {bold=true,alignment="center",fgcolor=Blitbuffer.COLOR_BLACK}),
             Ui.textbox(author,content_w,author_height,face("smallinfofont",8.7,12.2),
                 {alignment="center",fgcolor=Blitbuffer.COLOR_BLACK}),
-            Ui.textbox(download_active and "下载中" or (status~="" and status or reading_badge),
+            Ui.textbox(download_active and "下载中" or (status~="" and status or access_badge or reading_badge),
                 content_w,status_height,face("smallinfofont",8.5,11.8),
                 {alignment="center",fgcolor=Blitbuffer.COLOR_BLACK}),
         }
@@ -940,6 +940,13 @@ local function shelf_book_card(book, width, height, callback, hold_callback, sho
             x_off = math.max(0, cover_w - badge_w - inset), y_off = inset,
             outlined_badge_text(reading_badge, badge_w, badge_h, face("smallinfofont", 9.2, 13)),
         }
+    end
+    if access_badge then
+        local badge_h=UiScale.dp(20,17,27)
+        local badge_w=math.min(cover_w, U.utf8_len(access_badge)*UiScale.dp(9,8,12)+UiScale.dp(10,8,15))
+        cover_layer[#cover_layer+1]=OffsetContainer:new{x_off=math.floor((cover_w-badge_w)/2),
+            y_off=cover_h-badge_h,
+            outlined_badge_text(access_badge,badge_w,badge_h,face("cfont",9.2,13))}
     end
 
     local body = VerticalGroup:new{align = "center", cover_layer, VerticalSpan:new{height = vgap}}
@@ -1383,7 +1390,8 @@ function HomeWidget:_render_grid(children, m, x, y, width, height, books, on_ope
         local item_w = card_w
         local item_x = x + col * (card_w + col_gap)
         local item_y = y + row * (card_h + row_gap)
-        self:_add(children,item_x,item_y,shelf_book_card(book, item_w, card_h, on_open, on_hold,self.opts.show_shelf_covers~=false))
+        self:_add(children,item_x,item_y,shelf_book_card(book, item_w, card_h, on_open, on_hold,
+            self.opts.show_shelf_covers~=false,self.opts.book_badge and self.opts.book_badge(book)))
         if self._building_shelf_slots and not folder then
             local key=shelf_book_key(book)
             if key~="" then
@@ -2271,7 +2279,8 @@ function HomeWidget:updateBook(book_id)
     local old=slot.parent[slot.index]
     local replacement=OffsetContainer:new{
         x_off=slot.x,y_off=slot.y,
-        shelf_book_card(book,slot.w,slot.h,self.opts.on_open_book,self.opts.on_hold_book),
+        shelf_book_card(book,slot.w,slot.h,self.opts.on_open_book,self.opts.on_hold_book,
+            self.opts.show_shelf_covers~=false,self.opts.book_badge and self.opts.book_badge(book)),
     }
     slot.parent[slot.index]=replacement
     slot.book=book

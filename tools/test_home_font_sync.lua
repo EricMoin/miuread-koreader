@@ -125,3 +125,16 @@ item(shown,"思源宋体").callback()
 assert(home.ui_font_mode=="default" and plugin.ui.font.font_face=="Source Han Serif CN")
 assert(item(shown,"思源宋体").post_text_func()=="使用中")
 print("Home follows the last book font; settings and reader open the same catalog and share installed fonts")
+load("_apply_shared_reader_font","_show_weread_fonts")
+load("onUpdatePos","onDocumentRerendered")
+local shared={ui_font_mode="shared",ui_font_face="Selected at home"}
+plugin.store.preferences=function() return {home_ui=shared} end
+plugin._home_preferences=function() return shared,{home_ui=shared} end
+local saves=0
+plugin._save_home_preferences=function() saves=saves+1 end
+plugin.ui={font={font_face="Previously chosen for this book",onSetFont=function(font,face) font.font_face=face end}}
+plugin:_apply_shared_reader_font()
+assert(plugin.ui.font.font_face=="Selected at home" and saves==0)
+plugin.ui.font.font_face="Selected in the reader"
+plugin:onUpdatePos()
+assert(saves==1 and plugin:_home_ui_font_name(shared)=="Selected in the reader")

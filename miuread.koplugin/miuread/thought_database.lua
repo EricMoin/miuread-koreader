@@ -5,7 +5,7 @@ local lfs = require("libs/libkoreader-lfs")
 
 local ThoughtDatabase = {}
 
-ThoughtDatabase.SCHEMA_VERSION = 5
+ThoughtDatabase.SCHEMA_VERSION = 6
 ThoughtDatabase.FILE_NAME = "thoughts.sqlite3"
 
 local function chapter_key(value)
@@ -44,6 +44,7 @@ local function initialize(conn)
             likes INTEGER NOT NULL DEFAULT 0,
             created INTEGER NOT NULL DEFAULT 0,
             review_id TEXT NOT NULL DEFAULT '',
+            reply_count INTEGER,
             PRIMARY KEY(chapter_uid, range_key, ordinal),
             FOREIGN KEY(chapter_uid, range_key)
                 REFERENCES thought_groups(chapter_uid, range_key)
@@ -113,6 +114,7 @@ local function compact_group(group)
                 abstract = tostring(row.abstract or ""),
                 author = tostring(row.author or ""),
                 likes = tonumber(row.likes or 0) or 0,
+                reply_count = tonumber(row.reply_count),
                 created = tonumber(row.created or 0) or 0,
                 review_id = tostring(row.review_id or ""),
             }
@@ -142,7 +144,18 @@ end
 local function open(store, book_id, read_only)
     if read_only ~= true then store:book_dir(book_id) end
     local conn = SQLiteStore.open(database_path(store, book_id), read_only == true)
-    if read_only ~= true then initialize(conn) end
+    if read_only ~= true then
+        initialize(conn)
+        local function verify_column()
+            local statement=conn:prepare("SELECT reply_count FROM thought_comments LIMIT 0")
+            statement:close()
+        end
+        if not pcall(verify_column) then
+            -- Another writer may finish the migration before this connection.
+            pcall(conn.exec,conn,"ALTER TABLE thought_comments ADD COLUMN reply_count INTEGER")
+            verify_column()
+        end
+    end
     return conn
 end
 
@@ -214,21 +227,21 @@ local function merge_chapter(conn, chapter_uid, groups, keep_complete)
                     SET content = CASE WHEN ? <> '' THEN ? ELSE content END,
                         abstract = CASE WHEN ? <> '' THEN ? ELSE abstract END,
                         author = CASE WHEN ? <> '' THEN ? ELSE author END,
-                        likes = ?,
+                        likes = ?, reply_count = COALESCE(NULLIF(?,-1),reply_count),
                         review_id = CASE WHEN ? <> '' THEN ? ELSE review_id END
                     WHERE chapter_uid = ? AND range_key = ? AND ordinal = ?]])
                 update:bind(item.content, item.content, item.abstract, item.abstract,
-                    item.author, item.author, item.likes, item.review_id, item.review_id,
+                    item.author, item.author, item.likes, item.reply_count or -1, item.review_id, item.review_id,
                     chapter_uid, range, ordinal):step()
                 update:close()
             else
                 next_ordinal = next_ordinal + 1
                 ordinal = next_ordinal
                 local insert = conn:prepare([[INSERT INTO thought_comments(
-                    chapter_uid, range_key, ordinal, content, abstract, author, likes, created, review_id
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)]])
+                    chapter_uid, range_key, ordinal, content, abstract, author, likes, created, review_id, reply_count
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?,-1))]])
                 insert:bind(chapter_uid, range, ordinal, item.content, item.abstract,
-                    item.author, item.likes, item.created, item.review_id):step()
+                    item.author, item.likes, item.created, item.review_id,item.reply_count or -1):step()
                 insert:close()
                 added = added + 1
             end
@@ -475,7 +488,7 @@ function ThoughtDatabase.load_chapter(store, book_id, chapter_uid)
         group_stmt:close()
 
         local comment_stmt = conn:prepare([[
-            SELECT range_key, content, abstract, author, likes, created, review_id
+            SELECT *
               FROM thought_comments
              WHERE chapter_uid = ? ORDER BY range_key, ordinal
         ]])
@@ -483,12 +496,12 @@ function ThoughtDatabase.load_chapter(store, book_id, chapter_uid)
         while true do
             local row = comment_stmt:step()
             if not row then break end
-            local group = by_range[tostring(row[1] or "")]
+            local group = by_range[tostring(row[2] or "")]
             if group then
                 group.texts[#group.texts + 1] = {
-                    content=tostring(row[2] or ""), abstract=tostring(row[3] or ""),
-                    author=tostring(row[4] or ""), likes=tonumber(row[5] or 0) or 0,
-                    created=tonumber(row[6] or 0) or 0, review_id=tostring(row[7] or ""),
+                    content=tostring(row[4] or ""), abstract=tostring(row[5] or ""),
+                    author=tostring(row[6] or ""), likes=tonumber(row[7] or 0) or 0,
+                    created=tonumber(row[8] or 0) or 0, review_id=tostring(row[9] or ""),reply_count=tonumber(row[10]),
                 }
             end
         end
@@ -523,7 +536,7 @@ function ThoughtDatabase.prewarm_chapter(store, book_id, chapter_uid, limit)
         local comments=0
         for _,group in ipairs(groups) do
             local comment_stmt=conn:prepare([[
-                SELECT content, abstract, author, likes, created, review_id
+                SELECT *
                   FROM thought_comments
                  WHERE chapter_uid = ? AND range_key = ? ORDER BY ordinal
             ]])
@@ -532,9 +545,9 @@ function ThoughtDatabase.prewarm_chapter(store, book_id, chapter_uid, limit)
                 local row=comment_stmt:step()
                 if not row then break end
                 group.texts[#group.texts+1]={
-                    content=tostring(row[1] or ""), abstract=tostring(row[2] or ""),
-                    author=tostring(row[3] or ""), likes=tonumber(row[4] or 0) or 0,
-                    created=tonumber(row[5] or 0) or 0, review_id=tostring(row[6] or ""),
+                    content=tostring(row[4] or ""), abstract=tostring(row[5] or ""),
+                    author=tostring(row[6] or ""), likes=tonumber(row[7] or 0) or 0,
+                    created=tonumber(row[8] or 0) or 0, review_id=tostring(row[9] or ""),reply_count=tonumber(row[10]),
                 }
                 comments=comments+1
             end
@@ -560,7 +573,7 @@ function ThoughtDatabase.find(store, book_id, chapter_uid, range)
         if not known then return {known=false} end
         local group = {range=tostring(range or ""), texts={}}
         local statement = conn:prepare([[
-            SELECT content, abstract, author, likes, created, review_id
+            SELECT *
               FROM thought_comments
              WHERE chapter_uid = ? AND range_key = ? ORDER BY ordinal
         ]])
@@ -569,9 +582,9 @@ function ThoughtDatabase.find(store, book_id, chapter_uid, range)
             local row = statement:step()
             if not row then break end
             group.texts[#group.texts + 1] = {
-                content=tostring(row[1] or ""), abstract=tostring(row[2] or ""),
-                author=tostring(row[3] or ""), likes=tonumber(row[4] or 0) or 0,
-                created=tonumber(row[5] or 0) or 0, review_id=tostring(row[6] or ""),
+                content=tostring(row[4] or ""), abstract=tostring(row[5] or ""),
+                author=tostring(row[6] or ""), likes=tonumber(row[7] or 0) or 0,
+                created=tonumber(row[8] or 0) or 0, review_id=tostring(row[9] or ""),reply_count=tonumber(row[10]),
             }
         end
         statement:close()

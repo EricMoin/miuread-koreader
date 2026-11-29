@@ -26,6 +26,13 @@ package.loaded.docsettings={open=function() error("download removal must not ope
 local Library=require("miuread.local_library")
 assert(Library.validate_root("/books"))
 assert(not Library.validate_root("/mnt/us/koreader/books"))
+local comic_root="/mnt/us/koreader/Downloads"
+directories[comic_root]=1
+entries[comic_root]={"漫画.MOBI"}
+files[comic_root.."/漫画.MOBI"]=128
+assert(Library.validate_root(comic_root))
+assert(Library.list_tree(comic_root).books[1].format=="MOBI")
+assert(not Library.validate_root(comic_root.."/../plugins"))
 local original=Library.list_tree("/books")
 assert(#original.books==3 and not Library.snapshot_changed(original))
 files["/books/Fiction/two.epub"]=18

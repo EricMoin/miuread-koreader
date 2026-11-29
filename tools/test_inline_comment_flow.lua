@@ -70,8 +70,8 @@ function api:readreviews(id,uid,batch)
     end
     assert(batch[1].count==5 and batch[1].synckey==0 and batch[1].maxIdx==nil)
     return {bookId=id,chapterUid=7,reviews={
-        {range="5-15",hasMore=true,maxIdx=8,pageReviews={
-            {reviewId="selected",content="这是其他读者留下的想法",author={name="读者",vid="123"}},
+        {range="05-015",hasMore=true,maxIdx=8,pageReviews={
+            {reviewId="selected",content="这是其他读者留下的想法",commentsCount=3,author={name="读者",vid="123"}},
             {reviewId="mine",content="这是我自己的想法",author={name="我",vid="42"}},
         }},
         {range="16-20",pageReviews={{reviewId="other-range",content="另一段的想法"}}},
@@ -92,6 +92,7 @@ assert(not sync:fetch_range("book","7","7") and calls.range==0)
 local range=assert(sync:fetch_range("book","7","5-15"))
 assert(#range.texts==1 and range.texts[1].review_id=="selected" and calls.range==1)
 assert(saved_groups[1].range=="5-15" and #saved_groups[1].texts==1 and saved_cursor==8)
+assert(saved_groups[1].texts[1].reply_count==3)
 assert(sync:range_has_more("book","7","5-15"))
 assert(not sync:range_has_more("book","7","7"))
 assert(sync:fetch_range("book","7","5-15").texts[1]==nil and calls.range==1)
