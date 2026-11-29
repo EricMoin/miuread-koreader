@@ -255,5 +255,36 @@ make_chapter('<p>Another edition <em>Darcy &amp; Elizabeth</em> were here.</p>'
     ..'<aside role="doc-footnote" id="wt_1" class="footnote weread-book-footnote"><p>Generated footnote 1</p></aside>')
 assert(not Native.for_document(store,"book","7",generated))
 assert(not Native.ensure(source_reader,store,"book","7",generated))
+make_chapter('<p>😀 <em>Darcy &amp; Elizabeth</em> were here.</p>')
+local login="first-session"
+local official_store={
+    limited_online_dir="/ram/online",
+    auth=function() return {login_session_id=login} end,
+    book_cache_path=function() return "/isolated" end,
+    book_dir=function() end,
+}
+package.loaded["miuread.download_database"]={account_key=function() return "fixture" end}
+local official_file="/isolated/eink-progress-fixture-7-v8.xhtml"
+files[official_file]=chapter_raw
+local requested=0
+local official_reader={eink_comment_source=function(_,id,uid,options)
+    assert(id=="book" and uid=="7" and options.allow_limited)
+    requested=requested+1
+    return chapter_raw,"html",8,true,os.time()+120
+end}
+assert(Native.ensure(official_reader,official_store,"book","7",generated,8))
+assert(requested==0 and Native.personal_alignment(official_store,"book","7",generated,8))
+files[official_file]=nil
+assert(Native.ensure(official_reader,official_store,"book","7",generated,8))
+local temp_file="/ram/online/book/7-online.epub.miu-comment-source"
+assert(requested==1 and files[temp_file] and not files["/isolated/eink-comment-source-7.json"])
+assert(Native.personal_alignment(official_store,"book","7",generated,8))
+assert(not Native.personal_alignment(official_store,"book","7",generated,9))
+local clock=os.time
+os.time=function() return clock()+121 end
+assert(not Native.personal_alignment(official_store,"book","7",generated,8))
+os.time=clock
+login="next-session"
+assert(not Native.personal_alignment(official_store,"book","7",generated,8))
 os.remove(generated)
 print("Native comment offsets preserve UTF-16 and are checked against the actual EPUB")

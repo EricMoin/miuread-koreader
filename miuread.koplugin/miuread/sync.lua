@@ -512,10 +512,12 @@ function Sync:entitlement_page(record,document,page,xpointer,when,context)
     if not row or not row.entitlement_owner then return true end
     context=context or self:entitlement_context(record)
     local Entitlement=require("miuread.download_entitlements")
-    local grants=context.pages and context.pages[page]
+    local grants=not xpointer and context.pages and context.pages[page]
     if not grants then
-        grants=Entitlement.page_grants(row,document or {},page,xpointer)
-        if context.pages and page~=nil then context.pages[page]=grants end
+        grants=Entitlement.page_grants(row,document or {},page,xpointer,function()
+            return require("miuread.eink_text_progress").page_chapters(record,document,page,xpointer)
+        end)
+        if not xpointer and context.pages and page~=nil and #grants>0 then context.pages[page]=grants end
     end
     return Entitlement.window_end(row,grants,context.snapshot,context.owner,when or os.time())
 end

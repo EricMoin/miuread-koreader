@@ -217,6 +217,13 @@ jobs:
           start = None
           end = len(lines)
           heading = f"## {version}"
+          matches = [line for line in lines if (
+              line == heading or line.startswith(heading + " - ")
+              or line.startswith(heading + " — ")
+          )]
+          if len(matches) > 1:
+              print(f"::error::CHANGELOG.md 中 {version} 有重复版本标题。")
+              sys.exit(1)
 
           for index, line in enumerate(lines):
               if (

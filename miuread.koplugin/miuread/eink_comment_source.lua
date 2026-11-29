@@ -12,8 +12,8 @@ local function path(store,id,uid)
     return store:book_cache_path(id).."/eink-comment-source-"..U.id_name(uid)..".json"
 end
 
-local function load(store,id,uid)
-    local body=U.read_file(path(store,id,uid),true)
+local function decode(file,id,uid)
+    local body=U.read_file(file,true)
     if not body or #body>LIMIT*4 then return nil end
     local ok,row=pcall(Json.decode,body)
     if not ok or type(row)~="table" or row.book_id~=tostring(id) or row.uid~=tostring(uid)
@@ -22,11 +22,54 @@ local function load(store,id,uid)
 end
 
 local function version_compatible(row,version)
-    return row and (not version or not row.version or tonumber(row.version)==version)
+    return row and (not version or tonumber(row.version)==version)
+end
+
+local function temporary_path(store,id,uid)
+    local root=store.limited_online_dir
+    if not root or root=="" then return nil end
+    return root.."/"..U.id_name(id).."/"..U.id_name(uid).."-online.epub.miu-comment-source"
+end
+
+local function login_id(store)
+    local auth=type(store.auth)=="function" and store:auth() or {}
+    return tostring(auth.login_session_id or "")
+end
+
+local function load(store,id,uid,version)
+    local permanent=decode(path(store,id,uid),id,uid)
+    if version_compatible(permanent,version) then return permanent end
+    local temporary=temporary_path(store,id,uid)
+    local row=temporary and decode(temporary,id,uid)
+    if row and (row.login~=login_id(store) or (tonumber(row.expires) or 0)<=os.time()) then
+        os.remove(temporary)
+        row=nil
+    end
+    if row and row.login~="" and version_compatible(row,version) then return row end
+    if version then
+        local raw=require("miuread.eink_progress_source").cached_raw(store,id,uid,version)
+        if raw then return {raw=raw,kind="html",book_id=tostring(id),uid=tostring(uid),version=version} end
+    end
 end
 
 function Source.exists(store,id,uid,version)
-    return version_compatible(load(store,id,uid),version)
+    return load(store,id,uid,version)~=nil
+end
+
+function Source.seed_temporary(store,id,uid,version,raw,kind,expires)
+    local target=temporary_path(store,id,uid)
+    local login=login_id(store)
+    version=tonumber(version)
+    if not target or login=="" or not version or version<=0
+        or (kind~="html" and kind~="text") or type(raw)~="string"
+        or raw=="" or #raw>LIMIT or not U.is_valid_utf8(raw) then return false end
+    local now=os.time()
+    expires=tonumber(expires) or now+300
+    if expires<=now then return false end
+    if not U.mkdir(target:match("^(.*)/[^/]+$")) then return false end
+    local row={login=login,expires=expires,book_id=tostring(id),uid=tostring(uid),
+        version=version,raw=raw,kind=kind}
+    return U.atomic_write(target,Json.encode(row),true)
 end
 
 local function visual_body(html)
@@ -88,10 +131,11 @@ local function verify(row,file,id,uid)
 end
 
 function Source.ensure(reader,store,id,uid,file,expected_version)
-    local cached=load(store,id,uid)
-    if version_compatible(cached,expected_version) and verify(cached,file,id,uid) then return true end
-    local raw,kind,version,limited=reader:eink_comment_source(id,uid)
-    if expected_version and (limited or tonumber(version)~=expected_version) then
+    expected_version=tonumber(expected_version)
+    local cached=load(store,id,uid,expected_version)
+    if cached and verify(cached,file,id,uid) then return true end
+    local raw,kind,version,limited,expires=reader:eink_comment_source(id,uid,{allow_limited=expected_version~=nil})
+    if expected_version and tonumber(version)~=expected_version then
         return nil,"eink_comment_book_version_unavailable"
     end
     if (kind~="html" and kind~="text") or type(raw)~="string" or raw==""
@@ -101,6 +145,9 @@ function Source.ensure(reader,store,id,uid,file,expected_version)
     local row={raw=raw,kind=kind,book_id=tostring(id),uid=tostring(uid),version=tonumber(version)}
     local proved,err=verify(row,file,id,uid)
     if not proved then return nil,err end
+    if limited then
+        return Source.seed_temporary(store,id,uid,version,raw,kind,expires)
+    end
     store:book_dir(id)
     return U.atomic_write(path(store,id,uid),Json.encode(row),true)
 end
@@ -120,14 +167,14 @@ end
 -- A download/progress XHTML file can render the same text with different tags
 -- and therefore different raw UTF-16 offsets.
 function Source.personal_alignment(store,id,uid,file,version)
-    local row=load(store,id,uid)
+    local row=load(store,id,uid,version)
     if not version_compatible(row,version) then return nil,"source_cache_missing" end
     if row.kind~="html" then return nil,"eink_comment_source_invalid" end
     local chapter,err=require("miuread.epub_installer").read_chapter_text_by_uid(file,id,uid)
     if not chapter then return nil,err end
     local original,rendered=require("miuread.eink_progress_source").align(row.raw,chapter)
     if not original then return nil,rendered end
-    return {source=original,rendered=rendered,version=tonumber(row.version)}
+    return {source=original,rendered=rendered,version=tonumber(row.version),raw=row.raw}
 end
 
 function Source.for_document(store,id,uid,file)

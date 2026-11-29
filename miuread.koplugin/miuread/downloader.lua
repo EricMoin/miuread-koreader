@@ -2543,8 +2543,14 @@ function Downloader:_book_once(input, opt, progress)
             if coord_body == "" then coord_body = AnnotationCoord.fromDownloadedXhtml(downloaded) end
             local cached_source, cache_error, native_source_cached
             if type(state)=="table" and state.native_progress_raw and transport.eink_only then
-                native_source_cached,cache_error=require("miuread.eink_progress_source").seed(
-                    self.store,book.bookId,uid,state.book_version,state.native_progress_raw)
+                if opt.limited_online then
+                    native_source_cached,cache_error=require("miuread.eink_comment_source").seed_temporary(
+                        self.store,book.bookId,uid,state.book_version,state.native_progress_raw,"html",
+                        state.online_expires)
+                else
+                    native_source_cached,cache_error=require("miuread.eink_progress_source").seed(
+                        self.store,book.bookId,uid,state.book_version,state.native_progress_raw)
+                end
             elseif type(state)=="table" and state.coordinate_source_authoritative==false then
                 cache_error="native_source_requires_web_verification"
             else

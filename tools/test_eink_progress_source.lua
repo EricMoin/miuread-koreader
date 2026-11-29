@@ -103,6 +103,30 @@ assert(not Coordinates.annotation_range(unavailable,reader,"fixture","40",17,
 assert(not Coordinates.annotation_range(unavailable,reader,"fixture","40",17,
     record,{},"morning",{left_review,review_group("new visitors.",1)}))
 
+local original_installed=installed
+local second_occurrence,second_end=Source.annotation_selection(duplicated_map,"bright","Between. A","morning")
+assert(second_occurrence>#Source.compact_text(phrase))
+local correct_start=one.rows[second_occurrence].first
+local correct_end=one.rows[second_end].last
+local reference={range=("%d-%d"):format(correct_start,correct_end),texts={{abstract="bright"}}}
+-- The server's single-word quote is ambiguous. Surrounding reference ranges
+-- establish the same offset basis; the selection context chooses the occurrence.
+local function duplicate_anchor(text)
+    local a,b=Source.annotation_selection(duplicated_map,text)
+    return {range=("%d-%d"):format(one.rows[a].first,one.rows[b].last),texts={{abstract=text}}}
+end
+local local_only={request=function() error("cached reference ranges already prove the offset") end}
+installed=duplicate.."<p>Unique closing paragraph.</p>"
+assert(Source.seed(reader.store,"fixture","40",17,installed))
+one,two=assert(Source.align(installed,installed))
+duplicated_map={source=one,rendered=two}
+local picked,end_at=Coordinates.annotation_range(local_only,reader,"fixture","40",17,record,
+    {context_before="Between. A",context_after="morning"},"bright",
+    {reference,duplicate_anchor("Between."),duplicate_anchor("Unique closing paragraph.")},true)
+assert(picked==correct_start and end_at==correct_end and fetches==1)
+installed=original_installed
+assert(Source.seed(reader.store,"fixture","40",17,raw))
+
 local cloud=assert(Source.remote_position(reader,record,{chapter_uid="40",offset=expected,version=17}))
 assert(cloud.eink_source_anchor==true and cloud.search_anchor_text==quote and fetches==1)
 local cloud_start=assert(Source.remote_position(reader,record,{chapter_uid="40",offset=0,version=17}))

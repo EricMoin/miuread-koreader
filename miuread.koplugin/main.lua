@@ -34116,6 +34116,7 @@ end
 
 function Plugin:_comment_worker(auth,data_dir,temp_dir,operation,book_id,uid,argument,more)
     local child=interactive_child_store(auth,data_dir,temp_dir,"eink")
+    child.limited_online_dir=self.store.limited_online_dir
     child.cache_books_dir=data_dir.."/books"
     function child:book_cache_path(id) return self.cache_books_dir.."/"..U.id_name(id) end
     function child:book_dir(id)
@@ -34201,7 +34202,7 @@ function Plugin:_cancel_current_comment_marks(reason)
     if active then active.async:cancel(reason or "comment marks cancelled") end
 end
 
-function Plugin:_schedule_current_comment_marks(scope,cached,record)
+function Plugin:_schedule_current_comment_marks(scope,cached,record,verify_source)
     if not self:_reader_session_is_weread() or not self:_thoughts_enabled()
         or self._miuread_suspended or HOME_SESSION.suspended then return end
     local document=self.ui and self.ui.document
@@ -34214,7 +34215,7 @@ function Plugin:_schedule_current_comment_marks(scope,cached,record)
     local path=self:_current_document_path()
     local native=require("miuread.comment_locator").uses_eink_ranges(path,record)
     local version=native and tonumber(record.progress_source_book_version)
-    if cached and os.time()-(tonumber(cached.updated_at) or 0)<1800 then
+    if not verify_source and cached and os.time()-(tonumber(cached.updated_at) or 0)<1800 then
         local underlines=cached.underlines or {}
         local needs_source=native and #underlines>0
         if not native then
@@ -34685,7 +34686,13 @@ function Plugin:_refresh_current_comment_overlay(force)
         local changed=overlay:setRecords(records)
         logger.info("[MiuRead][CommentOverlay] projected","chapter=",scope.chapter_uid,
             "matched=",tostring(stats and stats.matched or 0),
-            "unmatched=",tostring(stats and stats.unmatched or 0))
+            "unmatched=",tostring(stats and stats.unmatched or 0),
+            "reason=",tostring(stats and stats.error or ""))
+        local reason=stats and stats.error
+        if reason=="source_cache_missing" or reason=="eink_progress_chapter_text_differs"
+            or reason=="eink_comment_source_invalid" then
+            self:_schedule_current_comment_marks(scope,cached,context.record,true)
+        end
         if #groups>0 and (not records or #records==0)
             and not require("miuread.eink_comment_source").exists(self.store,scope.book_id,scope.chapter_uid,
                 tonumber(context.record.progress_source_book_version)) then
