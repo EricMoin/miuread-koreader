@@ -1,3 +1,7 @@
+## 6.6.1 - 2026-11-29
+
+- fix(eink): cast zstream pointer to void* for KOReader zlib FFI compatibility
+
 ## 6.6.0 - 2026-11-28
 
 - 书籍操作顺序、书签、插图续补、书城搜索到加书架
