@@ -45,12 +45,19 @@ local function fragment(xpointer)
     return type(xpointer)=="string" and tonumber(xpointer:match("/DocFragment%[(%d+)%]")) or nil
 end
 
-function M.page_grants(record,document,page,xpointer)
+function M.page_grants(record,document,page,xpointer,resolve_txt)
     local chapters=record.chapter_map or {}
     if record.document_format=="txt" then
-        -- TXT has no persistent chapter anchors in CRE. A page mapped by
-        -- percentage may straddle chapters, so use every applicable boundary.
-        return chapters
+        local first=chapters[1] and chapters[1].entitlement
+        if not first then return {} end
+        for index=2,#chapters do
+            local grant=chapters[index].entitlement
+            if not grant or grant.kind~=first.kind or grant.expires_at~=first.expires_at
+                or grant.checked_at~=first.checked_at then
+                return resolve_txt and resolve_txt() or {}
+            end
+        end
+        return {chapters[1]}
     end
     local first=fragment(xpointer)
     local function at(index)

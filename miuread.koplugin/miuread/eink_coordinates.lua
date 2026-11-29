@@ -88,9 +88,11 @@ local function review_range(Source,aligned,groups,first,last,quote)
     end
 end
 
-function M.annotation_range(native,reader,book_id,uid,version,record,row,quote,groups)
+function M.annotation_range(native,reader,book_id,uid,version,record,row,quote,groups,cache_only)
     local Source=require("miuread.eink_progress_source")
-    local aligned,err=Source.annotation_alignment(reader,record,uid,version)
+    local aligned,err=require("miuread.eink_comment_source").personal_alignment(
+        reader.store,book_id,uid,record.path,version)
+    if not aligned and not cache_only then aligned,err=Source.annotation_alignment(reader,record,uid,version) end
     if not aligned then return nil,err end
     local first,last=Source.annotation_selection(aligned,quote,row.context_before,row.context_after)
     if not first then return nil,last end

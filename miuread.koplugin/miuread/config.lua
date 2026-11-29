@@ -1,7 +1,6 @@
 local C = {
     NAME = "觅阅 · 微信读书助手",
-    VERSION = "6.7.0-beta.37",
-    VERSION = "6.6.1",
+    VERSION = "6.7.0-beta.38",
     SCHEMA = 136,
     MIN_SUPPORTED_SCHEMA = 113,
     PLUGIN_DIR = "miuread.koplugin",

@@ -230,7 +230,23 @@ def update_meta(version: str) -> None:
 def update_changelog(channel: str, version: str, current_tag: str) -> None:
     path = Path("CHANGELOG.md")
     text = path.read_text(encoding="utf-8")
-    if re.search(rf"(?m)^## {re.escape(version)}(?:\s+-\s+.*)?$", text):
+    # A heading can survive a merge while its notes move under another heading.
+    # Never silently accept or regenerate an existing malformed release entry:
+    # that could hide incorrectly attributed historical notes.
+    lines = text.splitlines()
+    heading = f"## {version}"
+    matches = [i for i, line in enumerate(lines) if (
+        line == heading or line.startswith(heading + " - ")
+        or line.startswith(heading + " — ")
+    )]
+    if len(matches) > 1:
+        raise SystemExit(f"CHANGELOG.md 中 {version} 有重复版本标题，请合并重复条目后重新发布。")
+    if matches:
+        start = matches[0] + 1
+        end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
+        if not any(line.strip().startswith("- ") and line.strip()[2:].strip()
+                   for line in lines[start:end]):
+            raise SystemExit(f"CHANGELOG.md 中 {version} 缺少有效更新列表项，请检查合并冲突及更新内容归属后重新发布。")
         return
 
     date = datetime.now(ZoneInfo("Asia/Tokyo")).date().isoformat()

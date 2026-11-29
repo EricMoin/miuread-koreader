@@ -272,18 +272,31 @@ function AnnotationSync:_locate_with_chapter_candidates(book, record, row, cache
             return nil,nil,"eink_book_version_changed","chapter"
         end
         local coordinates=require("miuread.eink_coordinates")
-        local ok,first,last=pcall(coordinates.lookup,native,book_id,uid,quote)
+        local ok,first,last
         local coord_source="eink_chapter_search"
-        if ok and first==nil and not plain and row.kind~="bookmark"
-            and (last=="eink_search_not_unique" or last=="eink_search_quote_unavailable"
-                or last=="eink_search_quote_mismatch") then
-            local source_record={book={book_id=book_id},record=record,path=row.source_path}
+        local source_record={book={book_id=book_id},record=record,path=row.source_path}
+        local function locate_from_source(cache_only)
             cache.review_groups=cache.review_groups or {}
             if not cache.review_groups[uid] then
                 cache.review_groups[uid]=ThoughtDatabase.load_chapter(self.store,book_id,uid) or {}
             end
-            ok,first,last,coord_source=pcall(coordinates.annotation_range,native,self.reader,
-                book_id,uid,version,source_record,row,quote,cache.review_groups[uid])
+            return pcall(coordinates.annotation_range,native,self.reader,book_id,uid,version,
+                source_record,row,quote,cache.review_groups[uid],cache_only)
+        end
+        if not plain and row.source_path and row.source_path~="" and row.kind~="bookmark" then
+            ok,first,last,coord_source=locate_from_source(true)
+            if ok and not first and last=="eink_source_selection_ambiguous" then
+                return nil,nil,last,"locate"
+            end
+        end
+        if not ok or first==nil then
+            ok,first,last=pcall(coordinates.lookup,native,book_id,uid,quote)
+            coord_source="eink_chapter_search"
+        end
+        if ok and first==nil and not plain and row.kind~="bookmark"
+            and (last=="eink_search_not_unique" or last=="eink_search_quote_unavailable"
+                or last=="eink_search_quote_mismatch") then
+            ok,first,last,coord_source=locate_from_source(false)
         end
         if not ok then return nil,nil,tostring(first),"locate" end
         if first==nil then return nil,nil,last,"locate" end

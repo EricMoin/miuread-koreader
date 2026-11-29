@@ -53,7 +53,12 @@ function Cache.allow_session(store,record)
 end
 
 function Cache.close_session(path)
-    if path then online_sessions[normalized(path)]=nil end
+    if not path then return end
+    local key=normalized(path)
+    if online_sessions[key] then
+        os.remove(key..".miu-comment-source")
+        online_sessions[key]=nil
+    end
 end
 
 function Cache.reusable(record)
@@ -133,6 +138,7 @@ function Cache.prune(store,options)
     local removed,read_changed,prefetch_changed=0,false,false
     for _,row in ipairs(result.rows) do
         if os.remove(row.file) then
+            if Cache.is_limited_file(store,row.file) then os.remove(row.file..".miu-comment-source") end
             if row.source=="read" then os.remove(finished_marker(row.file)) end
             row.variants[row.kind]=nil
             removed=removed+1

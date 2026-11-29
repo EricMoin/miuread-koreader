@@ -136,6 +136,12 @@ function Source.seed(store,id,uid,version,raw)
     return U.atomic_write(cache_path(store,id,uid,version),raw,true)
 end
 
+function Source.cached_raw(store,id,uid,version)
+    if not version or version<=0 then return nil end
+    local raw=U.read_file(cache_path(store,id,uid,version),true)
+    if type(raw)=="string" and #raw>0 and #raw<=LIMIT and U.is_valid_utf8(raw) then return raw end
+end
+
 function Source.align(raw,html)
     local source=stream(raw)
     if not source or #source.rows<12 then return nil,"eink_source_invalid" end

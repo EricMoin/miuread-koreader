@@ -47,6 +47,47 @@ assert(not Rights.window_end(record,Rights.page_grants(record,document,9),status
 assert(not Rights.reminder_due("never",now) and not Rights.reminder_due(now+259200,now))
 assert(Rights.reminder_due(now,now))
 
+local plain=assert(arg[1]).."/mixed-rights.txt"
+local owned_text="An owned chapter starts with an independently recognizable passage.\n"
+local limited_text="A membership chapter begins with a completely different paragraph.\n"
+local file=assert(io.open(plain,"wb"))
+assert(file:write(owned_text,limited_text))
+file:close()
+record.document_format="txt"
+record.text_size=#owned_text+#limited_text
+record.chapter_map={
+    {uid="1",index=1,text_offset=0,text_bytes=#owned_text,entitlement=owned},
+    {uid="2",index=2,text_offset=#owned_text,text_bytes=#limited_text,entitlement=trial},
+}
+local samples={
+    owned_start="An owned chapter starts",
+    owned_end="independently recognizable passage.",
+    mixed_start="an independently recognizable passage.",
+    member_start="A membership chapter begins",
+    member_end="completely different paragraph.",
+}
+package.loaded["miuread.precise_position"]={capture=function(_,_,_,xp)
+    return samples[xp] and {anchor_candidates={{anchor_text=samples[xp],point_side="start"}}}
+end}
+local Text=require("miuread.eink_text_progress")
+local pages={"owned_start","mixed_start","member_start"}
+local txt_doc={getPageXPointer=function(_,page) return pages[page] end,getPageCount=function() return #pages end,
+    getPrevVisibleChar=function(_,point)
+        if point=="mixed_start" then return "owned_end" end
+        return "member_end"
+    end}
+local function txt_grants(page)
+    return Rights.page_grants(record,txt_doc,page,nil,function()
+        return Text.page_chapters({path=plain,record=record},txt_doc,page)
+    end)
+end
+local expired=now+601
+assert(Rights.window_end(record,txt_grants(1),status,"A",expired)==true)
+assert(#txt_grants(2)==2 and Rights.window_end(record,txt_grants(2),status,"A",expired)==false)
+assert(Rights.window_end(record,txt_grants(3),status,"A",expired)==false)
+assert(not Rights.window_end(record,txt_grants(4),status,"A",expired))
+os.remove(plain)
+
 local calls,denied=0,false
 local http={}
 function http:download_to_file(url,path)

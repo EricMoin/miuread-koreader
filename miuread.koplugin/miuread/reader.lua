@@ -1384,23 +1384,25 @@ function Reader:_eink_shared_style_images(css,assets,root,key,includes_shared_re
     end
 end
 
-function Reader:eink_comment_source(book_id,uid)
-    local root=image_work_root(self,book_id,uid)
+function Reader:eink_comment_source(book_id,uid,options)
+    local limited_root=options and options.allow_limited and self.store.limited_online_dir
+    local root=image_work_root(self,book_id,uid,limited_root)
     local native=require("miuread.eink_client").new(self.http,self.store)
-    local ok,raw,kind,version,limited=pcall(function()
+    local ok,raw,kind,version,limited,expires=pcall(function()
         local archive,envelope,vid,info=native:download({bookId=book_id},{chapterUid=uid},
-            root.."/comment-source.zip",{read_online=true,eink_only=true,images=false})
+            root.."/comment-source.zip",{read_online=true,eink_only=true,images=false,
+                limited_online=limited_root~=nil and limited_root~=false,online_server_only=true})
         local chapter_limited=info and (info.online_expires~=nil or info.online_server_only==true)
         if info and info.format=="txt" then
-            return require("miuread.eink_text").read_chapter(archive,book_id,uid),"text",info.version,chapter_limited
+            return require("miuread.eink_text").read_chapter(archive,book_id,uid),"text",info.version,chapter_limited,info.online_expires
         end
         local body,format=require("miuread.eink_archive").read(archive,envelope,vid,root,
             {chapter_uid=uid,coordinate_only=true,images=false})
-        return body,format,info and info.version,chapter_limited
+        return body,format,info and info.version,chapter_limited,info and info.online_expires
     end)
     Util.remove_tree(root)
     if not ok then error(raw,0) end
-    return raw,kind,version,limited
+    return raw,kind,version,limited,expires
 end
 
 -- This entry point is used only by the download transport selector. Ordinary
@@ -1461,7 +1463,7 @@ function Reader:eink_chapter(book, chapter, format, opt)
             online_expires=chapter_info and chapter_info.online_expires,
             download_grant=chapter_info and chapter_info.download_grant,
             online_server_only=chapter_info and chapter_info.online_server_only}
-        if single_source and not opt.translation and not opt.limited_online then
+        if single_source and not opt.translation then
             state.native_progress_raw=html
         end
         if opt.images ~= false then
