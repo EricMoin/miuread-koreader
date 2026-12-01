@@ -2,8 +2,7 @@
 package.path="./miuread.koplugin/?.lua;"..package.path
 package.loaded["libs/libkoreader-lfs"]={}
 package.loaded["logger"]={info=function() end,warn=function() end}
-package.loaded["miuread.digests"]={sha256=function(value) return "fixture:"..#value end}
-package.loaded["miuread.diagnostic_log"]={now=os.clock,record=function() end}
+package.loaded["miuread.diagnostic_log"]={now=os.time,record=function() end}
 package.loaded["miuread.http"]={
     auth_error_code=function(value) return tostring(value):match("error_code=(%-?%d+)") end,
     is_auth_error=function(value) return tostring(value):find("HTTP 401",1,true)~=nil end,

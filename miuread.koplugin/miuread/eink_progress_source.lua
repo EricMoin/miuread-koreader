@@ -113,13 +113,19 @@ function Source.compact_text(text)
     return normalize(text)
 end
 
-local function identity(record,uid)
+local function identity(record,uid,annotation_version)
     local row=record and record.record or {}
-    if row.eink_content_mode~="eink-offline" and row.eink_content_mode~="eink-online" then return nil end
+    if row.eink_content_mode~="eink-offline" and row.eink_content_mode~="eink-online" then
+        -- Older generated EPUBs have no E-Ink mode. For a personal annotation
+        -- the live book version, embedded chapter id and full chapter alignment
+        -- below still let us prove its position against a fresh E-Ink source.
+        if not annotation_version or (row.eink_content_mode or "")~="" then return nil end
+    end
     if row.translation_mode or row.annotation_requested or row.variant=="notes" then return nil end
-    local id=tostring((record.book or {}).book_id or "")
+    local id=tostring((record and record.book or {}).book_id or "")
     local version=tonumber(row.progress_source_book_version)
-    local file=tostring(record.path or row.file or "")
+    if not version or version<=0 then version=annotation_version end
+    local file=tostring(record and record.path or row.file or "")
     if id=="" or not tostring(uid or ""):match("^%d+$") or not version or version<=0 or not file:match("%.epub$") then return nil end
     return id,version,file
 end
@@ -152,9 +158,10 @@ function Source.align(raw,html)
     return nil,"eink_progress_chapter_text_differs"
 end
 
-local function load_map(reader,record,uid,allow_fetch)
-    local id,version,file=identity(record,uid)
+local function load_map(reader,record,uid,allow_fetch,annotation_version)
+    local id,version,file=identity(record,uid,annotation_version)
     if not id then return nil,"eink_progress_format_unavailable" end
+    if annotation_version and annotation_version~=version then return nil,"eink_book_version_changed" end
     local store=reader.store
     local raw=U.read_file(cache_path(store,id,uid,version),true)
     local fetched=not raw
@@ -162,7 +169,8 @@ local function load_map(reader,record,uid,allow_fetch)
     if not raw and not allow_fetch then return nil,"source_cache_missing" end
     if not raw then
         local ok,kind,returned_version
-        ok,raw,kind,returned_version,limited=pcall(reader.eink_comment_source,reader,id,uid)
+        ok,raw,kind,returned_version,limited=pcall(reader.eink_comment_source,reader,id,uid,
+            annotation_version and {allow_limited=true} or nil)
         if not ok then return nil,raw end
         if kind~="html" or tonumber(returned_version)~=version then return nil,"eink_progress_book_version_changed" end
     end
@@ -195,10 +203,8 @@ local function row_for_byte(rows,byte)
 end
 
 function Source.annotation_alignment(reader,record,uid,version,allow_fetch)
-    local map,err=load_map(reader,record,uid,allow_fetch~=false)
-    if not map then return nil,err end
-    if map.version~=version then return nil,"eink_book_version_changed" end
-    return map
+    if not tonumber(version) or tonumber(version)<=0 then return nil,"eink_book_version_changed" end
+    return load_map(reader,record,uid,allow_fetch~=false,tonumber(version))
 end
 
 function Source.annotation_selection(map,quote,context_before,context_after)

@@ -5,7 +5,7 @@ local logger = require("logger")
 
 local LocalAnnotationDatabase = {}
 
-LocalAnnotationDatabase.SCHEMA_VERSION = 7
+LocalAnnotationDatabase.SCHEMA_VERSION = 8
 LocalAnnotationDatabase.FILE_NAME = "local_annotations.sqlite3"
 
 local function database_path(store, book_id)
@@ -16,8 +16,24 @@ local function safe_alter(conn, sql)
     pcall(conn.exec, conn, sql)
 end
 
-local function initialize(conn)
-    local previous = tonumber(SQLiteStore.get_text(conn, "local_annotation_schema_version") or 0) or 0
+-- Home can discover pending books before any worker opens them for migration.
+-- Use the same predicate there so a parked failure only becomes work once.
+local function upgrade_retry_filter(previous)
+    if previous < 6 then
+        return [[(present = 1 AND remote_id = '' AND sync_state IN ('locate_failed','metadata_failed','coord_failed'))]]
+    end
+    if previous >= 8 then return "0" end
+    return [[(present = 1 AND remote_id = '' AND (
+        (sync_state = 'locate_failed' AND last_stage = 'locate'
+         AND COALESCE(NULLIF(sync_kind,''),kind) IN ('highlight','thought')
+         AND last_error IN ('not_found','footnote_display_not_found:not_found')
+         AND instr(COALESCE(NULLIF(trim(selected_text),''),text), '&') > 0)
+        OR (sync_state = 'metadata_failed' AND last_stage = 'chapter'
+            AND last_error GLOB 'coord_fetch_failed:*network request failed*')
+    ))]]
+end
+
+local function upgrade_schema(conn, previous)
     conn:exec([[
         CREATE TABLE IF NOT EXISTS local_annotations (
             local_id TEXT PRIMARY KEY,
@@ -76,19 +92,10 @@ local function initialize(conn)
         conn:exec([[UPDATE local_annotations SET synced_note=note
             WHERE sync_state='synced' AND (kind='thought' OR sync_kind='thought');]])
     end
-    if previous < 6 then
-        -- Re-evaluate old local-only failures once after upgrading. This lets a
-        -- newer locator recover beta-era bookmark/highlight failures, but once
-        -- the current version has tried them they stay actionable instead of
-        -- being retried on every ordinary sync. `unknown`/delete_unknown may
-        -- already exist remotely and must never be reset into a blind POST.
-        conn:exec([[
-            UPDATE local_annotations
-               SET sync_state = 'local_only', last_stage = '', last_error = ''
-             WHERE present = 1 AND remote_id = ''
-               AND sync_state IN ('locate_failed','metadata_failed','coord_failed');
-        ]])
-    end
+    conn:exec([[
+        UPDATE local_annotations
+           SET sync_state = 'local_only', last_stage = '', last_error = '', last_attempt_at = 0
+         WHERE ]] .. upgrade_retry_filter(previous))
 
     conn:exec([[
         CREATE INDEX IF NOT EXISTS idx_local_annotation_book
@@ -102,6 +109,18 @@ local function initialize(conn)
     ]])
     SQLiteStore.set_text(conn, "local_annotation_schema_version",
         tostring(LocalAnnotationDatabase.SCHEMA_VERSION))
+end
+
+local function initialize(conn)
+    local function version()
+        return tonumber(SQLiteStore.get_text(conn, "local_annotation_schema_version")) or 0
+    end
+    if version() >= LocalAnnotationDatabase.SCHEMA_VERSION then return end
+    SQLiteStore.transaction(conn, function()
+        -- Another worker may have finished upgrading while this one waited.
+        local previous = version()
+        if previous < LocalAnnotationDatabase.SCHEMA_VERSION then upgrade_schema(conn, previous) end
+    end)
 end
 
 local function open(store, book_id, read_only)
@@ -906,7 +925,9 @@ function LocalAnnotationDatabase.global_summary(store)
             local ok = pcall(function()
                 local schema_version=tonumber(SQLiteStore.get_text(conn, "local_annotation_schema_version") or 0) or 0
                 local statement = conn:prepare([[
-                    SELECT kind, sync_state, COUNT(*) FROM local_annotations
+                    SELECT kind, sync_state, COUNT(*),
+                           SUM(CASE WHEN ]] .. upgrade_retry_filter(schema_version) .. [[ THEN 1 ELSE 0 END)
+                      FROM local_annotations
                      WHERE (present = 1 AND sync_state IN
                         ('local_only','locate_failed','metadata_failed','coord_failed','unknown','held_local'))
                         OR sync_state IN ('delete_pending','delete_unknown')
@@ -926,12 +947,11 @@ function LocalAnnotationDatabase.global_summary(store)
                     elseif state_name == "held_local" then
                         out.held_local = out.held_local + count
                     elseif state_name == "locate_failed" or state_name == "metadata_failed" or state_name == "coord_failed" then
-                        out.action_required = out.action_required + count
+                        local recheck = tonumber(row[4]) or 0
+                        out.upgrade_recheck = out.upgrade_recheck + recheck
+                        out.action_required = out.action_required + count - recheck
                         local action_key="action_"..kind
-                        if out[action_key]~=nil then out[action_key]=out[action_key]+count end
-                        if schema_version < LocalAnnotationDatabase.SCHEMA_VERSION then
-                            out.upgrade_recheck = out.upgrade_recheck + count
-                        end
+                        if out[action_key]~=nil then out[action_key]=out[action_key]+count-recheck end
                     else
                         out.pending = out.pending + count
                     end
@@ -956,13 +976,11 @@ function LocalAnnotationDatabase.pending_books(store, limit)
         if ok_conn and conn then
             pcall(function()
                 local schema_version=tonumber(SQLiteStore.get_text(conn, "local_annotation_schema_version") or 0) or 0
-                local states=schema_version < LocalAnnotationDatabase.SCHEMA_VERSION
-                    and "('local_only','locate_failed','metadata_failed','coord_failed','unknown')"
-                    or "('local_only','unknown')"
                 local statement = conn:prepare([[
                     SELECT book_id, kind, sync_state, COUNT(*) FROM local_annotations
-                     WHERE (present = 1 AND sync_state IN ]]..states..[[)
+                     WHERE (present = 1 AND sync_state IN ('local_only','unknown'))
                         OR sync_state IN ('delete_pending','delete_unknown')
+                        OR ]] .. upgrade_retry_filter(schema_version) .. [[
                      GROUP BY book_id, kind, sync_state
                 ]])
                 while true do
