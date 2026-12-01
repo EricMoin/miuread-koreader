@@ -29,9 +29,12 @@ function conn:prepare(query)
     local stmt = ffi.new("sqlite3_stmt*[1]")
     check(sql.sqlite3_prepare_v2(db[0], query, -1, stmt, nil))
     return {
+        -- SQLite borrows SQLITE_STATIC strings until the statement is finalized.
+        bound = {},
         bind = function(self, ...)
             for i, value in ipairs({...}) do
-                check(sql.sqlite3_bind_text(stmt[0], i, tostring(value), -1, ffi.cast("void*", -1)))
+                self.bound[i] = tostring(value)
+                check(sql.sqlite3_bind_text(stmt[0], i, self.bound[i], -1, nil))
             end
             return self
         end,
@@ -46,7 +49,10 @@ function conn:prepare(query)
             end
             return row
         end,
-        close = function() check(sql.sqlite3_finalize(stmt[0])) end,
+        close = function(self)
+            check(sql.sqlite3_finalize(stmt[0]))
+            self.bound = nil
+        end,
     }
 end
 package.loaded["lua-ljsqlite3/init"] = {open = function() return conn end}
