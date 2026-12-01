@@ -160,18 +160,21 @@ function ShelfItem:init()
         bold=true,
     }
 
-    local details = tostring(self.entry.author or "")
-    if details ~= "" and tostring(self.entry.status or "") ~= "" then details = details .. " · " end
-    details = details .. tostring(self.entry.status or "")
+    local parts={}
+    local badge=self.menu.book_badge and self.menu.book_badge(self.entry.book)
+    if badge then parts[#parts+1]=badge end
+    if self.entry.author and self.entry.author~="" then parts[#parts+1]=self.entry.author end
+    if self.entry.status and self.entry.status~="" then parts[#parts+1]=self.entry.status end
     local info = TextBoxWidget:new{
-        text=details,
+        text=table.concat(parts," · "),
         face=face("smallinfofont", 10, 13),
         width=text_w,
         height=math.floor(h * .28),
         height_adjust=false,
         height_overflow_show_ellipsis=true,
         alignment="left",
-        fgcolor=Blitbuffer.COLOR_DARK_GRAY,
+        bold=badge~=nil,
+        fgcolor=badge and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY,
     }
 
     local text_group = VerticalGroup:new{
@@ -285,6 +288,26 @@ function ShelfMenu:onMenuHold(entry)
     return true
 end
 
+-- Resolve file-backed covers, download state and reading progress only for
+-- books about to be displayed. A cover repaint should reuse the same rows.
+function ShelfMenu:prepareBookItems(first,last)
+    local books={}
+    for index=first,last do
+        local entry=self.item_table[index]
+        if entry.needs_prepare then books[#books+1]=entry.book end
+    end
+    if #books==0 then return end
+    self.prepare_books(books)
+    for index=first,last do
+        local entry=self.item_table[index]
+        if entry.needs_prepare then
+            entry.cover_path=entry.book.cover_path
+            entry.status=status_text(entry.book)
+            entry.needs_prepare=nil
+        end
+    end
+end
+
 function ShelfMenu:updateItems(select_number, no_recalculate_dimen)
     local old_dimen = self.dimen and self.dimen:copy()
     self.layout = {}
@@ -294,6 +317,9 @@ function ShelfMenu:updateItems(select_number, no_recalculate_dimen)
     self.content_group:resetLayout()
     Menu._recalculateDimen(self, no_recalculate_dimen)
     local offset = (self.page - 1) * self.perpage
+    if self.prepare_books then
+        self:prepareBookItems(offset+1, math.min(#self.item_table,offset+self.perpage))
+    end
     for index_on_page = 1, self.perpage do
         local index = offset + index_on_page
         local entry = self.item_table[index]
@@ -379,8 +405,9 @@ function ShelfView.show(opts)
             book_id=book.bookId or book.book_id,
             title=book.display_title or book.title,
             author=book.author,
-            status=status_text(book),
+            status=not opts.prepare_books and status_text(book) or nil,
             cover_path=book.cover_path,
+            needs_prepare=opts.prepare_books~=nil,
             show_cover=opts.show_covers ~= false,
             book=book,
         }
@@ -402,6 +429,8 @@ function ShelfView.show(opts)
         is_borderless=true,
         title_bar_fm_style=true,
         on_select_callback=opts.on_select,
+        prepare_books=opts.prepare_books,
+        book_badge=opts.book_badge,
         on_hold_callback=opts.on_hold,
         on_page_changed=page_callback,
         on_close_callback=opts.on_close,

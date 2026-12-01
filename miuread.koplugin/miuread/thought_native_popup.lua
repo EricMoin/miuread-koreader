@@ -271,6 +271,7 @@ local NativePopup = InputContainer:extend{
     name = "miuread_thought_native_popup",
     _miuread_transient = true,
     _miuread_modal_surface = true,
+    modal = true,
     -- This is a transparent full-screen input layer around a smaller popup.
     -- Marking it as opaque prevents ReaderUI from repainting areas exposed when
     -- a dynamically sized page becomes shorter.
@@ -370,6 +371,7 @@ function NativePopup:_content_identity()
             parts[#parts + 1] = table.concat({
                 clean(item.author),
                 tostring(tonumber(item.likes or 0) or 0),
+                tostring(item.reply_count or ""),
                 clean_body(item.content),
                 tostring(item.review_id or ""),
             }, "\31")
@@ -389,6 +391,7 @@ function NativePopup:_layout_cache_key(width, maximum_height, metrics)
         tostring(metrics.meta_size),
         tostring(metrics.source_size),
         self.online_likes_enabled == true and "likes-on" or "likes-off",
+        self.on_replies_callback and "replies-on" or "replies-off",
         clean(self.font_name),
         ThoughtFaceFactory:signature(),
     }, "|")
@@ -396,10 +399,12 @@ end
 
 function NativePopup:_measure_piece(piece, width, metrics)
     self._measurement_cache = self._measurement_cache or {}
+    local comment=self.comments and self.comments[tonumber(piece.comment_index)]
     local key = table.concat({
         clean(piece.author),
         tostring(tonumber(piece.likes or 0) or 0),
         self.online_likes_enabled == true and tostring(piece.review_id or "") or "",
+        tostring(comment and comment.reply_count or ""),
         piece.continuation and "1" or "0",
         clean_body(piece.content),
         tostring(width),
@@ -489,8 +494,22 @@ function NativePopup:_piece_widget(piece, width, metrics, interactive)
     -- A forced height clipped or completely hid author names on later pages on
     -- some Kindle font metrics. Keep the row muted so the comment body remains
     -- the primary reading focus.
+    local comment=self.comments and self.comments[tonumber(piece.comment_index)]
+    local reply_count=comment and tonumber(comment.reply_count)
+    local reply_button,reply_width
+    if reply_count and reply_count>0 and not piece.continuation and not comment.own
+        and self.on_replies_callback and clean(comment.review_id)~="" then
+        local label=TextWidget:new{text=" · "..tostring(reply_count).." 条回复",
+            face=metrics.meta_face,fgcolor=MUTED_TEXT_COLOR}
+        local size=label:getSize()
+        reply_width=size.w
+        reply_button=LikeButton:new{dimen=Geom:new{w=size.w,h=size.h},
+            callback=function() return self:_handle_action(4,comment) end,label}
+        if interactive then self.reply_buttons[#self.reply_buttons+1]=reply_button end
+    end
+    local meta_width=math.max(1,width-(reply_width or 0))
     local can_like = self.online_likes_enabled == true and not piece.continuation
-        and clean(piece.review_id) ~= ""
+        and not (comment and comment.own) and clean(piece.review_id) ~= ""
     if can_like then
         local suffix_text = " · 赞" .. (likes > 0 and (" " .. tostring(likes)) or "")
         local suffix = TextWidget:new{
@@ -501,7 +520,7 @@ function NativePopup:_piece_widget(piece, width, metrics, interactive)
         local suffix_size = suffix:getSize()
         local heart_w = math.max(26, math.floor(metrics.meta_size * 1.55 + .5))
         local heart_h = math.max(suffix_size.h, math.floor(metrics.meta_size * 1.35 + .5))
-        local author_w = math.max(1, width - suffix_size.w - heart_w)
+        local author_w = math.max(1, meta_width - suffix_size.w - heart_w)
         local author_widget = self:_text_box(author, metrics.meta_face, author_w, {
             line_height = 0.10,
             fgcolor = MUTED_TEXT_COLOR,
@@ -529,6 +548,7 @@ function NativePopup:_piece_widget(piece, width, metrics, interactive)
             author_widget,
             suffix,
             heart,
+            reply_button,
         }
     else
         local meta
@@ -539,10 +559,11 @@ function NativePopup:_piece_widget(piece, width, metrics, interactive)
         else
             meta = author
         end
-        group[#group + 1] = self:_text_box(meta, metrics.meta_face, width, {
+        local author_box = self:_text_box(meta, metrics.meta_face, meta_width, {
             line_height = 0.10,
             fgcolor = MUTED_TEXT_COLOR,
         })
+        group[#group + 1] = reply_button and HorizontalGroup:new{author_box,reply_button} or author_box
     end
     group[#group + 1] = VerticalSpan:new{height = metrics.meta_body_gap}
     group[#group + 1] = self:_text_box(content, metrics.body_face, width, {
@@ -945,6 +966,7 @@ function NativePopup:_build_comment_page(width, metrics, target_height)
     local hit_targets = {}
     local cursor_y = 0
     self.like_buttons = {}
+    self.reply_buttons = {}
     if #page == 0 then
         local empty_h = math.max(metrics.body_size * 2, Screen:scaleBySize(38))
         local top_gap = math.max(6, Screen:scaleBySize(5))
@@ -1100,6 +1122,7 @@ function NativePopup:_page_indicator_text()
     if self._pagination_complete ~= true then
         return tostring(math.max(1, tonumber(self.page_index) or 1)) .. " / …"
     end
+    if self.on_more_callback and self.page_index>=count then return "更多想法" end
     if count <= 1 then return "" end
     return tostring(clamp(self.page_index, 1, count)) .. " / " .. tostring(count)
 end
@@ -1110,7 +1133,7 @@ function NativePopup:_build_page_indicator(width, metrics, height)
 
     local count = #(self.pages or {})
     local current = clamp(self.page_index, 1, math.max(1, count))
-    local has_next = self._pagination_complete ~= true or current < count
+    local has_next = self._pagination_complete ~= true or current < count or self.on_more_callback~=nil
     local face = make_face(
         self.font_name, math.max(10, math.floor(metrics.meta_size * .92 + .5)), "smallinfofont"
     )
@@ -1208,8 +1231,9 @@ function NativePopup:_handle_action(index,comment)
         local review_id=tostring(comment.review_id or "")
         if review_id~="" then
             local open_replies=self.on_replies_callback
+            local page=self.page_index
             self:_close()
-            UIManager:nextTick(function() open_replies(comment) end)
+            UIManager:nextTick(function() open_replies(comment,page) end)
         end
         return true
     end
@@ -1225,6 +1249,12 @@ end
 function NativePopup:_show_action_menu(comment)
     comment=comment or self:_current_comment()
     if not comment or self.closing then return true end
+    if comment.own and self.on_manage_own_callback then
+        local manage=self.on_manage_own_callback
+        self:_close()
+        UIManager:nextTick(function() manage(comment) end)
+        return true
+    end
     self:_close_action_dialog()
     local texts=self:_action_texts(comment)
     local dialog
@@ -1235,7 +1265,7 @@ function NativePopup:_show_action_menu(comment)
         end
         return self:_handle_action(index,comment)
     end
-    dialog=ButtonDialog:new{
+    dialog=ButtonDialog:new{modal=true,
         title="评论操作",
         title_align="center",
         buttons={
@@ -1316,7 +1346,7 @@ function NativePopup:_build(reset_pages, anchor_comment)
             self.pages, self.page_heights = {}, {}
             self._pagination_state = {comment_index = 1, item = nil, remaining_content = nil, continuation = false, done = false}
             self._pagination_complete = false
-            self:_ensure_lazy_page(1)
+            self:_ensure_lazy_page(self.page_index)
             self._layout_cache_hit = false
         end
         self.page_index = clamp(self.page_index, 1, math.max(1, #self.pages))
@@ -1537,7 +1567,18 @@ function NativePopup:_change_page(delta)
         self:_ensure_lazy_page(target)
     end
     local pages = self.pages or {}
-    if target > #pages then return true end
+    if target > #pages then
+        if self.on_more_callback and not self.more_pending then
+            local pending={}
+            self.more_pending=pending
+            local function done()
+                if self.more_pending==pending then self.more_pending=false end
+            end
+            local ok,started=pcall(self.on_more_callback,self.page_index,done)
+            if not ok or started~=true then done() end
+        end
+        return true
+    end
 
     self.page_changing = true
     local previous_index = self.page_index
@@ -1635,16 +1676,27 @@ function NativePopup:onTapPage(_, ges)
     if not pos then return false end
     if self.close_dimen and not pos:notIntersectWith(self.close_dimen) then return self:_close() end
     if pos:notIntersectWith(self.popup_dimen) then return self:_close() end
+    for _, button in ipairs(self.reply_buttons or {}) do
+        local dimen=button.dimen
+        if tonumber(dimen.x) and tonumber(dimen.y) and not pos:notIntersectWith(dimen) then return button:trigger() end
+    end
     for _, button in ipairs(self.like_buttons or {}) do
         local dimen = button and button.dimen
         if dimen and tonumber(dimen.x) and tonumber(dimen.y) and not pos:notIntersectWith(dimen) then
             return button:trigger()
         end
     end
-    if pos.x < self.popup_dimen.x + math.floor(self.popup_dimen.w / 2) then
-        return self:_change_page(-1)
+    if self.on_more_callback and self.page_indicator_dimen and not pos:notIntersectWith(self.page_indicator_dimen)
+        and self._pagination_complete and self.page_index>=#(self.pages or {})
+        then
+        return self:_change_page(1)
     end
-    return self:_change_page(1)
+    local comment=self:_comment_at_position(pos)
+    if comment and comment.own then return self:_show_action_menu(comment) end
+    if pos.x < self.popup_dimen.x + math.floor(self.popup_dimen.w / 2) then
+        return self:_change_page(self.left_hand and 1 or -1)
+    end
+    return self:_change_page(self.left_hand and -1 or 1)
 end
 
 function NativePopup:onHoldComment(_, ges)
@@ -1711,10 +1763,14 @@ function NativePopup:_reopen(opts)
     self.width_ratio = opts.width_ratio
     self.height_ratio = opts.height_ratio
     self.online_likes_enabled = opts.online_likes_enabled == true
+    self.left_hand = opts.left_hand == true
     self.on_close_callback = opts.on_close
     self.on_interact_callback = opts.on_interact
     self.on_like_callback = opts.on_like
     self.on_replies_callback = opts.on_replies
+    self.on_manage_own_callback = opts.on_manage_own
+    self.on_more_callback = opts.on_more
+    self.more_pending = false
     self.on_error_callback = opts.on_error
     self.is_favorite_callback = opts.is_favorite_callback
     self.toggle_favorite_callback = opts.toggle_favorite_callback
@@ -1722,7 +1778,7 @@ function NativePopup:_reopen(opts)
     self.closing = false
     self.paint_failed = false
     self.page_changing = false
-    self.page_index = 1
+    self.page_index = opts.page_index or 1
     self.pages = nil
     self.page_heights = nil
     self._pagination_state = nil
@@ -1753,11 +1809,15 @@ function M.show(opts)
             font_name = opts.font_name,
             width_ratio = opts.width_ratio,
             height_ratio = opts.height_ratio,
+            page_index = opts.page_index or 1,
             online_likes_enabled = opts.online_likes_enabled == true,
+            left_hand = opts.left_hand == true,
             on_close_callback = opts.on_close,
             on_interact_callback = opts.on_interact,
             on_like_callback = opts.on_like,
             on_replies_callback = opts.on_replies,
+            on_manage_own_callback = opts.on_manage_own,
+            on_more_callback = opts.on_more,
             on_error_callback = opts.on_error,
             is_favorite_callback = opts.is_favorite_callback,
             toggle_favorite_callback = opts.toggle_favorite_callback,
@@ -1800,6 +1860,7 @@ function M.cleanup()
         popup.on_interact_callback = nil
         popup.on_like_callback = nil
         popup.on_replies_callback = nil
+        popup.on_more_callback = nil
         popup.on_error_callback = nil
         if popup[1] and type(popup[1].free) == "function" then
             pcall(popup[1].free, popup[1])

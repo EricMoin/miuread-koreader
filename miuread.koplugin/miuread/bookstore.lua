@@ -2,11 +2,14 @@ local U=require("miuread.util")
 local Data=require("miuread.bookstore_data")
 local UIManager=require("ui/uimanager")
 local ShelfView=require("miuread.shelf_view")
+local ReaderList=require("miuread.reader_list_dialog")
 local RawButtonDialog=require("ui/widget/buttondialog")
 local TransientGuard=require("miuread.transient_guard")
 local logger=require("logger")
+local has_socket,socket=pcall(require,"socket")
+local clock=has_socket and socket.gettime or os.time
 local M={}
-local ButtonDialog=RawButtonDialog:extend{_miuread_transient=true,_miuread_modal_surface=true}
+local ButtonDialog=RawButtonDialog:extend{modal=true,_miuread_transient=true,_miuread_modal_surface=true}
 function ButtonDialog:handleEvent(event)
     return require("miuread.gesture_bridge").handle(RawButtonDialog,self,event)
 end
@@ -56,14 +59,15 @@ local function cache(s,key,value)
     while #s.order>Data.CACHE_LIMIT do s.cache[table.remove(s.order,1)]=nil end
 end
 
-local function request(plugin,key,label,fn,callback,timeout)
-    TransientGuard.close_all()
+local function request(plugin,key,label,fn,callback,timeout,quiet)
+    if not quiet then TransientGuard.close_all() end
     local s=state(plugin)
     s.generation=s.generation+1
     local generation=s.generation
     local auth=U.copy(plugin.store:auth())
     local data_dir,temp_dir=plugin.store.data_dir,plugin.store.temp_dir
     close_loading(s)
+    if not quiet then
     local dialog
     dialog=ButtonDialog:new{
         title=label.."\n\n"..(key:find("^shelf:") and "正在确认微信书架，请稍候。" or "正在后台获取，请稍候。"),title_align="center",
@@ -82,6 +86,7 @@ local function request(plugin,key,label,fn,callback,timeout)
     }
     s.loading=dialog
     UIManager:show(dialog)
+    end
     local api_mode=require("miuread.api_transport").preference(plugin.store)
     local started,err=plugin:_run_interactive_network("bookstore:"..key,label,function()
         local store=plugin:_interactive_child_store(auth,data_dir,temp_dir,api_mode)
@@ -102,7 +107,7 @@ local function request(plugin,key,label,fn,callback,timeout)
         local payload=type(result.value)=="table" and result.value or {}
         if payload.auth_changed then plugin:_apply_interactive_auth{auth=payload.auth,changed=true} end
         callback(payload.request_ok==true,payload.request_ok and payload.value or payload.error)
-    end,{timeout=timeout or 40,on_cancel=function()
+    end,{timeout=timeout or 40,silent=quiet,on_cancel=function()
         if generation~=s.generation then return end
         s.generation=s.generation+1
         close_loading(s)
@@ -117,7 +122,11 @@ function M.reset(plugin)
         plugin._bookstore_shelf_auth=nil
     end
     local s=plugin._bookstore
-    if s then s.generation=s.generation+1 end
+    if s then
+        s.generation=s.generation+1
+        if s.cover_worker then s.cover_worker:cancel("bookstore reset") end
+        s.cover_view=nil
+    end
     close_view(plugin)
     plugin._bookstore=nil
 end
@@ -126,34 +135,244 @@ local function error_message(plugin,value,label)
     return plugin:_friendly_remote_error(tostring(value or "未知错误"),label)
 end
 
-function M.open(plugin)
-    state(plugin)
-    close_view(plugin)
-    if plugin._shelf_view then plugin:_close_current_shelf() end
-    return plugin:list("微信读书 · 书城",{
-        {text="为你推荐",post_text="根据阅读记录发现可能喜欢的书",callback=function()
-            if plugin:require_login() then M.browse(plugin,{kind="recommend",title="为你推荐"}) end
-        end},
-        {text="排行榜",post_text="总榜 · 飙升 · 新书 · 热门",callback=function() M.categories(plugin,true) end},
-        {text="分类浏览",post_text="按主题与子分类浏览",callback=function() M.categories(plugin,false) end},
-        {text="搜索微信读书",post_text="搜索全部图书",callback=function() plugin:search_dialog("搜索微信读书") end},
-        {text="微信书架",post_text="查看已加入的图书",callback=function() plugin:show_shelf(false,false,"account") end},
-    })
+local category_rows
+
+local function load_visible_covers(plugin,s,view,items,first,last)
+    if not plugin.library or not plugin:is_online() or not plugin.store.temp_dir then return end
+    local batch,keys,seen={},{},{}
+    s.cover_paths=s.cover_paths or {}
+    s.cover_attempts=s.cover_attempts or {}
+    for i=first,last do
+        for _,card in ipairs(items[i].cards or {}) do
+            local book=card.book
+            if book and book.cover~="" and not seen[book.cover] and not s.cover_attempts[book.cover] then
+                seen[book.cover]=true
+                batch[#batch+1]={bookId=book.bookId,cover=book.cover}
+                keys[#keys+1]=book.cover
+            end
+        end
+    end
+    local signature=table.concat(keys,"\n")
+    if s.cover_view==view and s.cover_batch==signature then return end
+    if s.cover_worker then s.cover_worker:cancel("visible books changed") end
+    s.cover_view,s.cover_batch=view,signature
+    if #batch==0 then return end
+    UIManager:scheduleIn(.20,function()
+        if view.closed or s.cover_view~=view or s.cover_batch~=signature then return end
+        s.cover_worker=s.cover_worker or require("miuread.async"):new(plugin.store,{disable_fallback=true})
+        if not s.cover_worker:available() then return end
+        local covers_dir=plugin.store.covers_dir
+        local started_at=clock()
+        s.cover_worker:run("bookstore_cover_batch",function()
+            local store={covers_dir=covers_dir,auth=function() return {} end,get=function(_,_,default) return default end}
+            local http=require("miuread.http"):new(store)
+            local library=require("miuread.library"):new(nil,http,store)
+            local result={}
+            for _,book in ipairs(batch) do
+                local ok,path=pcall(library.cache_cover,library,book,{thumbnail=true,cache_suffix="store",
+                    persist_index=false,skip_index_lookup=true,retries=0,timeout={3,5}})
+                if ok and path then result[book.cover]=path end
+            end
+            return result
+        end,function(result)
+            if view.closed or s.cover_view~=view or s.cover_batch~=signature then return end
+            logger.info("[MiuRead][Bookstore] covers","count=",#batch,"ms=",math.floor((clock()-started_at)*1000))
+            for _,key in ipairs(keys) do s.cover_attempts[key]=true end
+            if result and result.ok and next(result.value or {}) then
+                for key,path in pairs(result.value) do s.cover_paths[key]=path end
+                ReaderList.refresh(view)
+            end
+        end,38)
+    end)
 end
 
-local function category_rows(plugin,entries)
+function M.open(plugin,force)
+    local started_at=clock()
+    close_view(plugin)
+    if plugin._shelf_view then plugin:_close_current_shelf() end
+    local s=state(plugin)
+    local cached=s.cache.discovery
+    local logged_in=plugin:logged_in()
+    local data=U.copy(cached and cached.value or {})
+    local failed=false
+    local loading=logged_in and plugin:is_online()
+        and (force==true or not cached or os.time()-cached.at>Data.CACHE_TTL)
+    local rows={}
+    local function close_discovery()
+        s.cover_view,s.cover_batch=nil,nil
+        if s.cover_worker then s.cover_worker:cancel("bookstore home closed") end
+        if plugin._interactive_network_key=="bookstore:discovery" then
+            plugin:_cancel_interactive_network("source page closed")
+        end
+    end
+    local function back()
+        close_discovery()
+        plugin:show_book_sources()
+    end
+    local function reopen() M.open(plugin) end
+    local view
+    local function book_row(book,on_back)
+        return {text=book.title,post_text=plugin:_book_access_badge(book) or book.author,
+            callback=function() close_discovery(); plugin:book_menu(book,on_back) end}
+    end
+    local function open_section(section)
+        local items=category_rows(plugin,section.categories,function() open_section(section) end)
+        for _,book in ipairs(section.books) do
+            items[#items+1]=book_row(book,function() open_section(section) end)
+        end
+        if #section.books==0 and #section.categories==1 and #section.categories[1].children==0 then
+            return items[1].callback()
+        end
+        plugin:_show_miuread_menu(section.title,items,{page_size=8,on_back=reopen})
+    end
+    local function render()
+        for i=#rows,1,-1 do rows[i]=nil end
+        local function add_section(section)
+            local function show_all() close_discovery(); open_section(section) end
+            if #section.books==0 then
+                rows[#rows+1]={text=section.title,bold=true,post_text="查看分类",callback=show_all}
+                return
+            end
+            local cards={}
+            local actions={{label="查看全部",callback=show_all}}
+            local offset=s.home_offsets and s.home_offsets[section.kind] or 0
+            for i=1,math.min(#section.books,3) do
+                local book=section.books[(offset+i-1)%#section.books+1]
+                cards[#cards+1]={book=book,title=book.title,callback=book_row(book,reopen).callback,
+                    author=plugin:_book_access_badge(book),
+                    path=function() return s.cover_paths and s.cover_paths[book.cover] end}
+            end
+            if section.kind==23 and #section.books>3 then
+                table.insert(actions,1,{label="换一批",stay=true,callback=function()
+                    s.home_offsets=s.home_offsets or {}
+                    s.home_offsets[section.kind]=(offset+3)%#section.books
+                    render()
+                end})
+            end
+            rows[#rows+1]={text=section.title,cards=cards,section_actions=actions}
+        end
+        local recent=plugin._home_cloud_recent
+        if recent and recent.id==plugin:_home_cloud_recent_key() and #recent.books>0 then
+            add_section{title="最近阅读",books=recent.books,categories={}}
+        end
+        for _,section in ipairs(data.sections or {}) do
+            add_section(section)
+        end
+        if not logged_in then
+            rows[#rows+1]={text="扫码登录",callback=function() plugin:require_login("浏览微信读书",reopen) end}
+        elseif not data.sections and loading then
+            rows[#rows+1]={text="正在加载书城…",enabled=false}
+        elseif not data.sections or failed then
+            rows[#rows+1]={text=plugin:is_online() and "重新加载书城" or "联网后加载书城",callback=function()
+                if plugin:is_online() then M.open(plugin,true) else plugin:toast("请先连接网络",2) end
+            end}
+        end
+    end
+    render()
+    view=plugin:_show_miuread_menu("微信读书书城",rows,{
+        page_size=3,card_rows=true,initial_page=s.home_page,on_page_change=function(page) s.home_page=page end,
+        on_visible=function(...) load_visible_covers(plugin,s,...) end,
+        on_back=back,toolbar={
+            {{label="搜索书名、作者",callback=function()
+                close_discovery()
+                plugin:search_dialog("搜索微信读书",reopen)
+            end}},
+            {{label="分类",callback=function() close_discovery(); M.categories(plugin,false) end},
+             {label="榜单",callback=function() close_discovery(); M.categories(plugin,true) end},
+             {label="书币购书",callback=function() close_discovery(); M.bookcoins(plugin) end}},
+        },
+        on_dismiss=close_discovery,
+    })
+    logger.info("[MiuRead][Bookstore] first frame built","ms=",math.floor((clock()-started_at)*1000))
+    if not view or not loading then return view end
+    local started=request(plugin,"discovery","微信读书书城",function(api)
+        local home=Data.home(api:store_home())
+        if #home.sections==0 then error("微信读书书城没有返回可展示的栏目",0) end
+        return home
+    end,function(ok,value)
+        if ok then
+            data=value
+            cache(s,"discovery",data)
+        else
+            failed=true
+            logger.warn("[MiuRead][Bookstore] native homepage load failed",U.first_line(value,120))
+        end
+        loading=false
+        if view.closed then return end
+        render()
+        ReaderList.refresh(view)
+    end,55,true)
+    if not started then
+        loading=false
+        render()
+        ReaderList.refresh(view)
+    end
+    return view
+end
+
+function M.bookcoins(plugin,cursor,previous)
+    if not plugin:require_login() then return false end
+    local s=state(plugin)
+    cursor=cursor or 0
+    local back=previous or function() M.open(plugin) end
+    local function reload() M.bookcoins(plugin,cursor,previous) end
+    return request(plugin,"coin-catalog:"..cursor,"书币购书",function(api)
+        local native=api:_native({})
+        local coins=require("miuread.eink_bookcoins")
+        local data=Data.page("recommend",native:recommend_books(cursor,8),cursor,8)
+        local quote_context={funds=coins.balance(native)}
+        local offers,failed={},0
+        for _,book in ipairs(data.books) do
+            if book.bookId:match("^%d+$") and coins.can_offer(book) then
+                local ok,quote=pcall(coins.quote,native,book.bookId,nil,quote_context)
+                if not ok or quote.state=="unavailable" then
+                    failed=failed+1
+                elseif quote.state=="ready" or quote.state=="insufficient" then
+                    offers[#offers+1]={book=book,price=quote.price,affordable=quote.state=="ready"}
+                end
+            end
+        end
+        return {offers=offers,failed=failed,balance=quote_context.funds.total,
+            next_cursor=data.next_cursor,has_more=data.has_more}
+    end,function(ok,value)
+        if not ok then plugin:info(error_message(plugin,value,"书币购书")); return end
+        local rows,cards={},{}
+        for _,offer in ipairs(value.offers) do
+            local book=offer.book
+            if #cards==0 then rows[#rows+1]={text="书城推荐",cards=cards} end
+            cards[#cards+1]={book=book,title=book.title,author=plugin:_book_access_badge(book) or book.author,
+                action_label=string.format("%.2f 书币 · %s",offer.price/100,offer.affordable and "购买" or "查看"),
+                stay=true,callback=function() plugin:_show_weread_bookcoins(book,nil,reload) end,
+                path=function() return s.cover_paths and s.cover_paths[book.cover] end}
+            if #cards==3 then cards={} end
+        end
+        if #value.offers==0 then rows[1]={text="这批推荐暂无可用书币购买的整本书",enabled=false} end
+        if value.failed>0 then rows[#rows+1]={text="部分书价未能核对，可刷新重试",enabled=false} end
+        local title=value.balance and string.format("书币余额 %.2f",value.balance/100) or "书币余额暂未取得"
+        local function more()
+            if value.has_more then M.bookcoins(plugin,value.next_cursor,reload) end
+        end
+        local actions={{label="刷新",callback=reload}}
+        if value.has_more then actions[#actions+1]={label="下一批",callback=more} end
+        plugin:_show_miuread_menu(title,rows,{subtitle="书币到期 · 暂未取得",page_size=3,card_rows=true,
+            toolbar={actions},on_back=back,
+            on_visible=function(...) load_visible_covers(plugin,s,...) end})
+    end,80)
+end
+
+category_rows=function(plugin,entries,on_back)
     local rows={}
     for _,entry in ipairs(entries) do
         local current=entry
         local function browse()
             M.browse(plugin,{kind="category",category_id=current.id,rank=current.rank,title=current.title,
                 channel=current.channel,
-                on_back=function() M.categories(plugin,current.rank) end})
+                on_back=on_back or function() M.categories(plugin,current.rank) end})
         end
         if #current.children>0 then
             rows[#rows+1]={text=current.title,post_text=tostring(#current.children).." 个子分类",
                 sub_item_table_func=function()
-                    local children=category_rows(plugin,current.children)
+                    local children=category_rows(plugin,current.children,on_back)
                     table.insert(children,1,{text="全部 · "..current.title,callback=browse})
                     return children
                 end}
@@ -165,26 +384,59 @@ end
 function M.categories(plugin,rank,force)
     close_view(plugin)
     local s=state(plugin)
-    local function show(data,stale)
-        local entries=rank and data.ranks or data.categories
-        local rows=category_rows(plugin,entries or {})
-        table.insert(rows,1,{text="返回书城",callback=function() M.open(plugin) end})
-        rows[#rows+1]={text="刷新分类与榜单",callback=function() M.categories(plugin,rank,true) end}
-        if #entries==0 then table.insert(rows,2,{text="暂时没有可用分类",enabled=false}) end
-        plugin:list((rank and "排行榜" or "分类浏览")..(stale and " · 缓存" or ""),rows)
-    end
-    local cached=s.cache.categories
-    if cached and not force then show(U.copy(cached.value),os.time()-cached.at>Data.CACHE_TTL); return true end
-    return request(plugin,"categories","分类与榜单",function(api)
-        return require("miuread.bookstore_data").categories(api:store_categories())
-    end,function(ok,value)
-        if not ok then
-            if cached then show(U.copy(cached.value),true) end
-            plugin:info(error_message(plugin,value,"分类加载")); return
+    local key=rank and "ranks" or "categories"
+    local cached=s.cache[key]
+    local home=s.cache.discovery
+    local title=rank and "榜单" or "分类"
+    local function back() return M.open(plugin) end
+    local function return_to_picker() return M.categories(plugin,rank) end
+    local function home_entries()
+        local entries,seen={},{}
+        for _,section in ipairs(home and home.value.sections or {}) do
+            for _,entry in ipairs(section.categories) do
+                if entry.rank==rank and not seen[entry.id] then
+                    entries[#entries+1]=entry
+                    seen[entry.id]=true
+                end
+            end
         end
-        cache(s,"categories",value)
-        show(value,false)
-    end)
+        return entries
+    end
+    local entries=cached and (rank and cached.value.ranks or cached.value.categories) or home_entries()
+    local rows={}
+    local loading=plugin:is_online() and (force or not cached or os.time()-cached.at>Data.CACHE_TTL)
+    local function render()
+        for i=#rows,1,-1 do rows[i]=nil end
+        for _,row in ipairs(category_rows(plugin,entries,return_to_picker)) do rows[#rows+1]=row end
+        if loading then
+            if #rows==0 then rows[1]={text="正在加载"..title.."…",enabled=false} end
+        elseif #rows==0 then
+            rows[1]={text=plugin:is_online() and "重新加载"..title or "联网后加载"..title,
+                callback=function() if plugin:is_online() then M.categories(plugin,rank,true) end end}
+        end
+    end
+    render()
+    local view=plugin:_show_miuread_menu(title,rows,{page_size=7,on_back=back,on_close=back,dismiss_to_back=true,
+        on_dismiss=function()
+            if plugin._interactive_network_key=="bookstore:"..key then
+                plugin:_cancel_interactive_network("bookstore picker closed")
+            end
+        end})
+    if not view or not loading then return view end
+    local started=request(plugin,key,title,function(api)
+        return require("miuread.bookstore_data").categories(api:store_categories(rank))
+    end,function(ok,value)
+        if ok then
+            cache(s,key,value)
+            entries=rank and value.ranks or value.categories
+        else
+            logger.warn("[MiuRead][Bookstore] picker load failed",key,U.first_line(value,120))
+        end
+        loading=false
+        if not view.closed then render(); ReaderList.refresh(view) end
+    end,40,true)
+    if not started then loading=false; render(); ReaderList.refresh(view) end
+    return view
 end
 
 local function book_status(book)
@@ -239,11 +491,15 @@ local function show_page(plugin,s,spec,page,cached)
     if plugin._shelf_view then plugin:_close_current_shelf() end
     s.view=ShelfView.show{
         title=title,books=books,show_covers=show_covers,selected_tab="",
+        book_badge=function(book) return plugin:_book_access_badge(book) end,
         tabs={{id="back",label="返回",callback=back},
             {id="previous",label="上一页",callback=previous},
             {id="next",label=page.has_more and "下一页" or "已到底",callback=next_page}},
         left_action_label="搜索微信读书",right_action_label="刷新",
-        on_search=function() close_view(plugin); plugin:search_dialog("搜索微信读书") end,
+        on_search=function()
+            close_view(plugin)
+            plugin:search_dialog("搜索微信读书",function() M.browse(plugin,U.copy(spec)) end)
+        end,
         on_refresh=function() M.browse(plugin,U.copy(spec),true) end,
         on_select=select,on_hold=select,
         on_page_changed=function(view_page,first,last,view)
@@ -266,10 +522,6 @@ end
 function M.browse(plugin,spec,force)
     local s=state(plugin)
     spec=U.copy(spec)
-    if spec.channel=="eink" and s.mode=="web" then
-        plugin:info("接口设置已变化，请重新打开书城后重试。")
-        return false
-    end
     spec.cursor=spec.cursor or 0
     spec.page=spec.page or 1
     local key=Data.key(spec)
@@ -291,6 +543,7 @@ function M.browse(plugin,spec,force)
         return require("miuread.bookstore_data").page(query.kind,raw,query.cursor,Data.PAGE_SIZE)
     end,function(ok,value)
         if not ok then
+            logger.warn("[MiuRead][Bookstore] book list load failed",U.first_line(value,120))
             if cached then show_page(plugin,s,spec,U.copy(cached.value),true) end
             plugin:info(error_message(plugin,value,"书城加载")); return
         end
@@ -335,14 +588,15 @@ local function known_membership(plugin,id)
     return false
 end
 
-function M.shelf_action(plugin,book)
+function M.shelf_action(plugin,book,on_verified)
     local id=tostring(book.bookId or book.book_id or "")
     if id=="" then return nil end
     local _,_,entry=pending(plugin,id)
     local present=known_membership(plugin,id)
     return {text=entry and "确认微信书架状态" or (present and "从微信书架移除" or "加入微信书架"),
+        present=present,pending=entry~=nil,
         callback=function()
-            if present then M.remove_from_shelf(plugin,book) else M.add_to_shelf(plugin,book) end
+            if present then M.remove_from_shelf(plugin,book,on_verified) else M.add_to_shelf(plugin,book,on_verified) end
         end}
 end
 
@@ -365,74 +619,12 @@ local function shelf_error_message(plugin,value,desired)
     return error_message(plugin,value,"书架确认")
 end
 
-local function authorize_shelf(plugin,detail,client_access)
-    local vid,session=identity(plugin)
-    local dialog
-    dialog=ButtonDialog:new{
-        title=(client_access and "E-Ink 客户端授权\n\n请用微信扫码授权与觅阅相同的微信读书账号。智能阅读时间模式下，E-Ink 负责断网时间补传。"
-            or "书架管理需要客户端授权\n\n请使用微信扫描二维码，并选择与觅阅相同的微信读书账号。授权后，再重新选择移除。")
-            ..(detail and ("\n\n接口错误："..shelf_error_summary(detail)) or ""),title_align="center",
-        buttons={{{text="微信扫码授权",callback=function()
-            UIManager:close(dialog)
-            local current_vid,current_session=identity(plugin)
-            if current_vid~=vid or current_session~=session then
-                plugin:info("登录账号已变更，请重新选择书籍操作。")
-                return
-            end
-            if plugin._bookstore_shelf_auth then plugin._bookstore_shelf_auth:cancel() end
-            if plugin.auth_flow then plugin.auth_flow:cancel() end
-            local host={
-                is_online=function() return plugin:is_online() end,
-                online=function(_,label,fn) plugin:online(label,fn) end,
-                toast=function(_,text,duration) plugin:toast(text,duration) end,
-                info=function(_,text) plugin:info(text) end,
-                on_auth_success=function()
-                    if plugin.sync and plugin.sync.offline_time_controller then
-                        plugin.sync:offline_time_controller():authorization_restored(plugin)
-                    end
-                    -- QR login has just verified the new credentials through
-                    -- Native /shelf/sync; reflect that check without claiming
-                    -- any reading-time batch has already been uploaded.
-                    local fresh_auth=plugin.store:auth()
-                    plugin._eink_auth_check_vid=tostring((fresh_auth.account or {}).vid or (fresh_auth.cookies or {}).wr_vid or "")
-                    plugin._eink_auth_check_at=os.time()
-                    plugin._eink_auth_check_ok=true
-                    if plugin._refresh_miuread_menu then plugin:_refresh_miuread_menu() end
-                    plugin:info(client_access and "E-Ink 客户端授权已保存；已安排检查待上传的离线阅读时间。" or "书架管理授权已保存。请重新选择要移除的书籍。")
-                end,
-            }
-            local Client=require("miuread.shelf_client")
-            local Auth=require("miuread.auth")
-            local flow=Auth:new(plugin.http,plugin.store,host,Client.new(plugin.http,plugin.store))
-            plugin._bookstore_shelf_auth=flow
-            flow:start()
-        end},{text="取消",callback=function() UIManager:close(dialog) end}}},
-    }
-    TransientGuard.close_all()
-    UIManager:show(dialog)
-    return true
+local function authorize_shelf(plugin)
+    return plugin:confirm_eink_authorization()
 end
 
-function M.authorize_client(plugin)
+local function change_shelf(plugin,book,desired,confirmed,on_verified)
     if not plugin:require_login() then return false end
-    return authorize_shelf(plugin,nil,true)
-end
-
-local function change_shelf(plugin,book,desired,confirmed)
-    if not plugin:require_login() then return false end
-    local auth=plugin.store:auth()
-    local native_credentials=require("miuread.shelf_client").credentials(auth)
-    local native=require("miuread.api_transport").preference(plugin.store)~="web" and native_credentials
-    -- The membership worker first checks Web state. If the book has already
-    -- been removed remotely, it can confirm without prompting for native
-    -- credentials. Otherwise it requests native authorization before any
-    -- write. Keeping this check in the worker avoids false client scans.
-    if not desired then native=native_credentials end
-    if not native and tostring((auth.cookies or {}).wr_skey or "")=="" then
-        if not desired then return authorize_shelf(plugin) end
-        plugin:info("管理微信书架需要网页登录，请先扫码登录或修复登录。")
-        return false
-    end
     local id=tostring(book.bookId or book.book_id or "")
     if id=="" then return false end
     if plugin._interactive_network_key=="bookstore:shelf:"..id then
@@ -452,7 +644,7 @@ local function change_shelf(plugin,book,desired,confirmed)
                 plugin:info("登录账号已变更，请重新选择书籍操作。")
                 return
             end
-            change_shelf(plugin,target,false,true)
+            change_shelf(plugin,target,false,true,on_verified)
         end)
         return true
     end
@@ -481,7 +673,7 @@ local function change_shelf(plugin,book,desired,confirmed)
             if type(result.present)=="boolean" then cache(s,"shelf:"..id,result.present) end
             if result.stage=="credentials" and (require("miuread.http").is_auth_error(result.error)
                 or tostring(result.error):find("[MiuReadShelfAuthorization]",1,true)) then
-                authorize_shelf(plugin,result.error)
+                authorize_shelf(plugin)
             else
                 plugin:info("未提交"..(desired and "加入" or "移除").."，可稍后重新操作。\n\n"
                     ..shelf_error_message(plugin,result.error,desired))
@@ -510,6 +702,7 @@ local function change_shelf(plugin,book,desired,confirmed)
                     plugin:_reopen_shelf(plugin._last_shelf_mode,plugin._last_shelf_section)
                 end
             end,true,{skip_online_probe=true})
+            if value.state=="verified" and on_verified then on_verified() end
             return
         end
         local message=ok and type(value)=="table" and value.error or value
@@ -521,12 +714,12 @@ local function change_shelf(plugin,book,desired,confirmed)
     return started
 end
 
-function M.add_to_shelf(plugin,book)
-    return change_shelf(plugin,book,true)
+function M.add_to_shelf(plugin,book,on_verified)
+    return change_shelf(plugin,book,true,false,on_verified)
 end
 
-function M.remove_from_shelf(plugin,book)
-    return change_shelf(plugin,book,false)
+function M.remove_from_shelf(plugin,book,on_verified)
+    return change_shelf(plugin,book,false,false,on_verified)
 end
 
 return M

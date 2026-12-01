@@ -26,23 +26,24 @@ local function show_variant(plugin, book_id, variant)
     local book = generated_book(plugin, book_id)
     local kind = tostring(variant.kind or "")
     local label = tostring(variant.label or "版本")
-    local items = {
-        {text = "打开" .. label, callback = function() plugin:open_file(variant.file) end},
-    }
+    local record=variant.record or {}
+    local restricted=(tonumber(record.restricted_chapter_count) or 0)>0 and record.eink_content_mode
+    local items = {}
+    if not restricted or (tonumber(record.readable_chapter_count) or 0)>0 then
+        items[#items+1]={text="打开"..label,callback=function() plugin:open_file(variant.file) end}
+    end
+    if restricted then
+        items[#items+1]={text="下载详情",callback=function() plugin:_show_restricted_download_details(record,book) end}
+    end
     if kind == "clean" then
         items[#items + 1] = {
             text = "重新下载正文",
             callback = function() plugin:choose_download_mode(book, {annotations = false}, false) end,
         }
     end
-    -- Legacy variants remain manageable but deletion is an explicit
-    -- advanced action, distinct from the full-book cleanup operation.
     items[#items + 1] = {
-        text = "高级文件管理",sub_item_table_func=function() return {
-            {text="仅删除"..label,callback=function()
-                plugin:_confirm_delete_variant(book_id,kind,book.title or book_id)
-            end},
-        } end,
+        text="删除下载",
+        callback=function() plugin:_confirm_delete_variant(book_id,kind,book.title or book_id) end,
     }
     return plugin:list(label .. " · " .. human_size(variant.size), items)
 end
@@ -88,7 +89,11 @@ function M.open_generated(plugin, book_ref)
         }
     end
     items[#items + 1] = {
-        text = "删除书籍（清理本机全部关联数据）",
+        text="清理在线阅读缓存",
+        callback=function() plugin:_show_online_cache_management(book_id) end,
+    }
+    items[#items + 1] = {
+        text = "清除本书全部本机数据",
         separator = true,
         callback = function() plugin:_confirm_delete_book_downloads(book_id, stored.title or book_id) end,
     }

@@ -196,7 +196,7 @@ local function outlined_badge(text, width, height)
     return layer
 end
 
-local function book_card(book, width, height, on_select, on_hold)
+local function book_card(book, width, height, on_select, on_hold, access_badge)
     local title_h = UiScale.dp(31, 27, 44)
     local gap = UiScale.dp(3, 2, 5)
     local cover_h = math.max(UiScale.dp(116, 98, 190), height - title_h - gap)
@@ -206,15 +206,16 @@ local function book_card(book, width, height, on_select, on_hold)
     layer[#layer + 1] = cover
 
     local status = U.trim(tostring(book.status_text or book.download_status or ""))
-    local downloaded = book.generated == true or book.downloaded == true
+    local offline=book.offline_download
+    local downloaded=offline=="whole" or (offline==nil and (book.generated == true or book.downloaded == true
         or tostring(book.shelf_section or "") == "generated"
         or status == "已生成" or status == "已下载"
-        or (book.file and tostring(book.file) ~= "" and U.file_exists(tostring(book.file)))
+        or (book.file and tostring(book.file) ~= "" and U.file_exists(tostring(book.file)))))
     local progress = math.max(0, math.min(100, tonumber(book.progress) or 0))
-    if downloaded then
-        local badge = UiScale.dp(20, 18, 28)
+    if downloaded or offline=="partial" then
+        local badge = offline=="partial" and UiScale.dp(34,29,38) or UiScale.dp(20,18,28)
         local inset = UiScale.dp(3, 2, 5)
-        layer[#layer + 1] = OffsetContainer:new{x_off = inset, y_off = inset, outlined_badge("✓", badge, badge)}
+        layer[#layer + 1] = OffsetContainer:new{x_off = inset, y_off = inset, outlined_badge(offline=="partial" and "部分" or "✓",badge,UiScale.dp(20,18,28))}
     end
     if progress > 0 then
         local text = progress >= 100 and "已读" or tostring(math.floor(progress + .5)) .. "%"
@@ -228,6 +229,12 @@ local function book_card(book, width, height, on_select, on_hold)
         }
     end
 
+    if access_badge then
+        local badge_h=UiScale.dp(20,18,28)
+        local badge_w=math.min(cover_w,U.utf8_len(access_badge)*UiScale.dp(9,8,12)+UiScale.dp(10,8,15))
+        layer[#layer+1]=OffsetContainer:new{x_off=math.floor((cover_w-badge_w)/2),y_off=cover_h-badge_h,
+            outlined_badge(access_badge,badge_w,badge_h)}
+    end
     local body = VerticalGroup:new{
         align = "center",
         layer,
@@ -292,6 +299,7 @@ function GridShelfWidget:_notify_page()
     if not self.opts or not self.opts.on_page_changed then return end
     local first = (self.page - 1) * self.perpage + 1
     local last = math.min(#(self.opts.books or {}), first + self.perpage - 1)
+    if self.opts.prepare_books then self.opts.prepare_books(first,last) end
     pcall(self.opts.on_page_changed, self.page, first, last, self)
 end
 
@@ -376,7 +384,8 @@ function GridShelfWidget:_build()
         self:_add(layers,
             margin + col * (card_w + col_gap),
             grid_y + row * (card_h + row_gap),
-            book_card(book, card_w, card_h, self.opts.on_select, self.opts.on_hold))
+            book_card(book, card_w, card_h, self.opts.on_select, self.opts.on_hold,
+                self.opts.book_badge and self.opts.book_badge(book)))
         slot = slot + 1
     end
 

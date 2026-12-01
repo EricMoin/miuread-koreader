@@ -112,6 +112,7 @@ local SheetWidget = InputContainer:extend{
     name = "miuread_action_sheet",
     _miuread_transient = true,
     _miuread_modal_surface = true,
+    modal = true,
     -- This widget captures input over the whole screen, but only paints the
     -- floating bubble. It must not claim to cover the framebuffer, otherwise
     -- UIManager may skip repainting the HomeView underneath during close/refresh
@@ -313,7 +314,9 @@ function SheetWidget:_build()
     local has_title = tostring(self.opts.title or "") ~= ""
     local has_subtitle = tostring(self.opts.subtitle or "") ~= ""
     local title_h = has_title and UiScale.dp(has_subtitle and 32 or 29, has_subtitle and 29 or 26, has_subtitle and 44 or 39) or 0
-    local subtitle_h = has_subtitle and UiScale.dp(21, 19, 29) or 0
+    local large_subtitle=self.opts.large_subtitle==true
+    local subtitle_h = has_subtitle and (large_subtitle and (self.opts.book_access
+        and UiScale.dp(94,80,128) or UiScale.dp(55,49,73)) or UiScale.dp(21,19,29)) or 0
     local requested_columns=math.max(1,math.min(3,math.floor(tonumber(self.opts.columns) or 0)))
     local card_h = requested_columns==3 and UiScale.dp(64,58,84) or UiScale.dp(58,53,79)
     local footer_action = type(self.opts.footer_action) == "table" and self.opts.footer_action or nil
@@ -389,9 +392,11 @@ function SheetWidget:_build()
         }
     end
     if has_subtitle then
-        list[#list + 1] = TextBoxWidget:new{
+        self._subtitle_widget = TextBoxWidget:new{
             text = tostring(self.opts.subtitle),
-            face = UiScale.face("smallinfofont", 8.2, 12, 7.4),
+            face = large_subtitle and UiScale.face("cfont",14.5,19,12.8)
+                or UiScale.face("smallinfofont",8.2,12,7.4),
+            bold = large_subtitle,
             width = inner_w,
             height = subtitle_h,
             height_adjust = false,
@@ -399,6 +404,7 @@ function SheetWidget:_build()
             alignment = "left",
             fgcolor = Blitbuffer.COLOR_BLACK,
         }
+        list[#list + 1] = self._subtitle_widget
     end
     if header_h > 0 and count > 0 then list[#list + 1] = VerticalSpan:new{height = gap} end
 
@@ -603,6 +609,26 @@ function ActionSheet.close()
 end
 function ActionSheet.invalidate(_)
     -- Closed widgets are intentionally never cached or reused.
+    return true
+end
+function ActionSheet.set_subtitle(sheet,subtitle,is_price,rebuild)
+    if not sheet or sheet~=live_sheet or sheet._closed or not sheet._subtitle_widget then return false end
+    sheet.opts.subtitle=tostring(subtitle or "")
+    if rebuild then
+        local old=sheet.bubble_dimen or sheet.panel_dimen
+        sheet.opts.wide_last=#sheet.opts.actions%2==1
+        sheet:_build()
+        local bounds=old:combine(sheet.bubble_dimen or sheet.panel_dimen)
+        UIManager:setDirty(sheet,function() return "ui",bounds end)
+        return true
+    end
+    local widget=sheet._subtitle_widget
+    if is_price==false and sheet.opts.large_subtitle then
+        widget.face=UiScale.face("smallinfofont",8.2,12,7.4)
+        widget.bold=false
+    end
+    widget:setText(sheet.opts.subtitle)
+    UIManager:setDirty(sheet,function() return "ui",sheet.bubble_dimen or sheet.panel_dimen end)
     return true
 end
 function ActionSheet.show(opts)

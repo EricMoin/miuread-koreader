@@ -7,6 +7,7 @@ local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local LineWidget = require("ui/widget/linewidget")
+local ImageWidget = require("ui/widget/imagewidget")
 local OverlapGroup = require("ui/widget/overlapgroup")
 local UIManager = require("ui/uimanager")
 local Widget = require("ui/widget/widget")
@@ -90,6 +91,7 @@ local Dialog = InputContainer:extend{
     name = "miuread_reader_list_dialog",
     _miuread_transient = true,
     _miuread_modal_surface = true,
+    modal = true,
     -- Full-screen input layer, but only the centered dialog frame is opaque.
     -- Keeping this false lets UIManager repaint HomeView beneath us and then
     -- paint this dialog on top instead of treating transparent margins as opaque.
@@ -134,6 +136,8 @@ function Dialog:_push(title, items, subtitle)
         empty_text = parent.empty_text,
         on_close = parent.on_close,
         on_back = parent.on_back,
+        on_dismiss = parent.on_dismiss,
+        dismiss_to_back = parent.dismiss_to_back,
     }
     self.page = 1
     self.selected_key = ""
@@ -224,6 +228,7 @@ function Dialog:_run_item(item, index)
 end
 
 function Dialog:_row_widget(item, width, height, index)
+    if item.cards then return self:_section_widget(item,width,height) end
     local enabled = item.enabled ~= false
     -- Opt-in readonly rows keep readable contrast without making them tappable.
     local readable = enabled or item.readonly_label == true
@@ -239,20 +244,31 @@ function Dialog:_row_widget(item, width, height, index)
     local text_w = math.max(1, width - pad * 2 - icon_w - value_w - arrow_w
         - gap * ((icon_w > 0 and 1 or 0) + (value_w > 0 and 1 or 0) + (arrow_w > 0 and 1 or 0)))
     local detail = tostring(item.detail or "")
-    local label_h = detail ~= "" and math.max(1, math.floor(height * .60)) or height
+    local preview = item.preview_image
+    local two_lines = preview or detail ~= ""
+    local label_h = two_lines and math.max(1, math.floor(height * (preview and .44 or .60))) or height
     local detail_h = math.max(1, height - label_h)
 
     local text_layers = OverlapGroup:new{dimen = Geom:new{w = text_w, h = height}, allow_mirroring = false}
     text_layers[#text_layers + 1] = OffsetContainer:new{
         x_off = 0, y_off = 0,
         Ui.textbox(tostring(item.label or item.text or ""), text_w, label_h,
-            Skin.face("cfont", detail ~= "" and 11.1 or 11.6, detail ~= "" and 14.9 or 15.6, detail ~= "" and 9.4 or 9.9), {
+            Skin.face("cfont", two_lines and 11.1 or 11.6, two_lines and 14.9 or 15.6, two_lines and 9.4 or 9.9), {
                 bold = item.bold == true or item.checked == true,
                 alignment = "left",
                 fgcolor = readable and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_GRAY,
             }),
     }
-    if detail ~= "" then
+    if preview then
+        local image_h = math.min(detail_h, Skin.dp(43, 35, 50), math.max(1, math.floor(text_w / 5)))
+        text_layers[#text_layers + 1] = OffsetContainer:new{
+            x_off = 0, y_off = label_h + math.floor((detail_h - image_h) / 2),
+            ImageWidget:new{
+                file = preview, width = 5 * image_h, height = image_h,
+                original_in_nightmode = false,
+            },
+        }
+    elseif detail ~= "" then
         text_layers[#text_layers + 1] = OffsetContainer:new{
             x_off = 0, y_off = label_h,
             Ui.textbox(detail, text_w, detail_h, Skin.face("smallinfofont", 9.0, 11.9, 7.7), {
@@ -297,6 +313,66 @@ function Dialog:_row_widget(item, width, height, index)
     }
     tap[1] = CenterContainer:new{dimen = Geom:new{w = width, h = height}, row}
     return tap
+end
+
+function Dialog:_action_button(label,width,height,callback,search)
+    local tap=TapBox:new{dimen=Geom:new{w=width,h=height},callback=callback}
+    tap[1]=Skin.frame(width,height,{bordersize=Skin.line("thin"),radius=Skin.dp(6,5,9),
+        padding=0,background=Blitbuffer.COLOR_WHITE,color=Blitbuffer.COLOR_GRAY},
+        Ui.textbox(label,math.max(1,width-8),math.max(1,height-4),Skin.face("cfont",10.5,14,9),{
+            alignment="center",halign="center",bold=search==true,
+        }))
+    return tap
+end
+
+function Dialog:_section_widget(item,width,height)
+    local root=OverlapGroup:new{dimen=Geom:new{w=width,h=height},allow_mirroring=false}
+    local header=math.max(1,math.floor(height*.24))
+    local actions=item.section_actions or {}
+    local action_w=math.floor(math.min(width*.25, Skin.dp(95,78,118)))
+    local title_w=math.max(1,width-#actions*action_w)
+    root[#root+1]=OffsetContainer:new{Ui.textbox(item.label,title_w,header,Skin.face("cfont",12,16,10),
+        {bold=true,alignment="left"})}
+    for i,action in ipairs(actions) do
+        root[#root+1]=OffsetContainer:new{x_off=title_w+(i-1)*action_w,
+            self:_action_button(action.label,action_w,header,function()
+                if action.stay then action.callback(); self:_rebuild()
+                else self:_close(action.callback) end
+            end)}
+    end
+    local cell_w=math.max(1,math.floor(width/3))
+    local body=height-header
+    local label_h=math.max(1,math.floor(body*.34))
+    local cover_h=math.max(1,body-label_h-4)
+    local cover_w=math.max(1,math.min(cell_w-6,math.floor(cover_h*.7)))
+    for i,card in ipairs(item.cards) do
+        local tap=TapBox:new{dimen=Geom:new{w=cell_w,h=body},
+            callback=function()
+                if card.stay then return card.callback() end
+                self:_close(card.callback)
+            end}
+        local tile=OverlapGroup:new{dimen=Geom:new{w=cell_w,h=body},allow_mirroring=false}
+        local cover=card.path and card.path()
+        local image=cover and ImageWidget:new{file=cover,width=cover_w,height=cover_h}
+            or Skin.frame(cover_w,cover_h,{background=Blitbuffer.COLOR_LIGHT_GRAY})
+        tile[#tile+1]=OffsetContainer:new{x_off=math.floor((cell_w-cover_w)/2),image}
+        local detail_h=card.action_label and math.max(1,math.floor(label_h*.44)) or 0
+        local text=card.title
+        if card.author and card.author~="" then text=text.."\n"..card.author end
+        tile[#tile+1]=OffsetContainer:new{y_off=cover_h,
+            Ui.textbox(text,cell_w,label_h-detail_h,Skin.face("cfont",10,13,8.5),{
+                alignment="center",halign="center",
+            })}
+        if detail_h>0 then
+            tile[#tile+1]=OffsetContainer:new{y_off=cover_h+label_h-detail_h,
+                Ui.textbox(card.action_label,cell_w,detail_h,Skin.face("cfont",9,12,8),{
+                    bold=true,alignment="center",halign="center",
+                })}
+        end
+        tap[1]=tile
+        root[#root+1]=OffsetContainer:new{x_off=(i-1)*cell_w,y_off=header,tap}
+    end
+    return root
 end
 
 function Dialog:_inline_actions_widget(item, width, height)
@@ -363,6 +439,7 @@ function Dialog:_tab_widget(category, width, height, selected)
     local tap = TapBox:new{dimen = Geom:new{w = width, h = height}, callback = function()
         if self.selected_key ~= key then
             self.selected_key = key
+            if self.opts.on_category then self.opts.on_category(key) end
             self.page = 1
             self.expanded_index = nil
             self:_rebuild()
@@ -392,7 +469,9 @@ function Dialog:_build_content()
     local content_w = panel_w - pad * 2
     local header_h = math.max(Skin.dp(42, 36, 56), math.floor(sh * .041))
     local subtitle = tostring(resolved(self.opts and self.opts.subtitle, "") or "")
-    local subtitle_h = subtitle ~= "" and Skin.dp(27, 23, 36) or 0
+    local large_subtitle=self.opts.large_subtitle==true
+    local subtitle_h = subtitle~="" and (large_subtitle and (self.opts.book_access
+        and Skin.dp(94,80,128) or Skin.dp(55,49,73)) or Skin.dp(27,23,36)) or 0
     local categories = self:_categories()
     local selected = self:_selected_category()
     self.selected_key = tostring(selected and selected.key or "all")
@@ -404,9 +483,12 @@ function Dialog:_build_content()
     local row_h = math.max(Skin.dp(83, 72, 109), math.floor(sh * (portrait and .078 or .11)))
     local action_h = Skin.dp(40, 35, 52)
     local action_gap = Skin.dp(5, 4, 7)
+    local toolbar=self.opts.toolbar or {}
+    local toolbar_h=#toolbar*action_h
+    if self.opts.card_rows then row_h=math.floor(row_h*2) end
     local requested_page_size = self:_page_size()
     local max_h = math.floor(sh * (portrait and .76 or .84))
-    local fixed_h = pad * 2 + header_h + subtitle_h + tab_h + Skin.dp(8, 6, 12)
+    local fixed_h = pad * 2 + header_h + subtitle_h + tab_h + toolbar_h + Skin.dp(8, 6, 12)
     -- Reserve the inline action strip and pager even when they are initially
     -- hidden: expanding a row must never push the final row under the footer.
     local available_rows = max_h - fixed_h - pager_h_default - action_h - action_gap
@@ -423,6 +505,7 @@ function Dialog:_build_content()
     end
     local first = (self.page - 1) * page_size + 1
     local last = math.min(#items, first + page_size - 1)
+    if self.opts.on_visible then self.opts.on_visible(self,items,first,last) end
 
     local visible_slots = math.min(page_size, math.max(1, #items))
     local has_pager = #items > page_size
@@ -479,22 +562,57 @@ function Dialog:_build_content()
         return self:_close(self.opts and self.opts.on_close or nil, false)
     end}
     close[1] = Ui.icon("close", side_w, header_h, Skin.dp(20, 17, 27), {face = Skin.face("cfont", 16, 21, 13.5)})
+    local actions=self.opts.actions
+    local more,extra_width
+    if type(actions)=="table" and #actions>0 then
+        extra_width=side_w
+        more=TapBox:new{dimen=Geom:new{w=side_w,h=header_h},callback=function()
+            local buttons={}
+            local dialog
+            for _,action in ipairs(actions) do
+                buttons[#buttons+1]={{text=action.label,callback=function()
+                    UIManager:close(dialog)
+                    self:_close(action.callback)
+                end}}
+            end
+            local ButtonDialog=require("ui/widget/buttondialog")
+            dialog=ButtonDialog:new{modal=true,title=self.opts.title,buttons=buttons,
+                _miuread_modal_surface=true,_miuread_transient=true}
+            UIManager:show(dialog)
+        end}
+        more[1]=Ui.icon("more",side_w,header_h,Skin.dp(20,17,27),{face=Skin.face("cfont",16,21,13.5)})
+    end
     root[#root + 1] = OffsetContainer:new{
         x_off = panel_x + pad, y_off = y,
         HorizontalGroup:new{
             align = "center",
             back,
-            Ui.textbox(tostring(self.opts.title or "觅阅"), math.max(1, content_w - side_w * 2), header_h,
+            Ui.textbox(tostring(self.opts.title or "觅阅"), math.max(1, content_w - side_w * 2 - (extra_width or 0)), header_h,
                 Skin.face("cfont", 16.0, 20.6, 13.4), {bold = true, alignment = "center", halign = "center"}),
             close,
+            more,
         },
     }
     y = y + header_h
 
+    for _,group in ipairs(toolbar) do
+        local controls=HorizontalGroup:new{align="center"}
+        local width=math.floor(content_w/#group)
+        for _,action in ipairs(group) do
+            controls[#controls+1]=self:_action_button(action.label,width,action_h,function()
+                self:_close(action.callback)
+            end,#group==1)
+        end
+        root[#root+1]=OffsetContainer:new{x_off=panel_x+pad,y_off=y,controls}
+        y=y+action_h
+    end
+
     if subtitle_h > 0 then
+        local face=large_subtitle and Skin.face("cfont",14.5,19,12.8) or Skin.face("smallinfofont",8.7,11.5,7.4)
         root[#root + 1] = OffsetContainer:new{x_off = panel_x + pad, y_off = y,
-            Ui.textbox(subtitle, content_w, subtitle_h, Skin.face("smallinfofont", 8.7, 11.5, 7.4), {
-                alignment = "center", halign = "center", fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+            Ui.textbox(subtitle, content_w, subtitle_h, face, {
+                alignment="center",halign="center",bold=large_subtitle,
+                fgcolor=large_subtitle and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY,
             })}
         y = y + subtitle_h
     end
@@ -592,12 +710,16 @@ function Dialog:onTapDismiss(_, ges)
     local pos = ges and ges.pos
     if pos and (pos.y < self.frame_dimen.y or pos.y > self.frame_dimen.y + self.frame_dimen.h
         or pos.x < self.frame_dimen.x or pos.x > self.frame_dimen.x + self.frame_dimen.w) then
+        if self.opts.dismiss_to_back then return self:_close(self.opts.on_back) end
         return self:_close(nil, true)
     end
     return false
 end
 function Dialog:onSwipeDismiss(_, ges)
-    if ges and ges.direction == "north" then return self:_close(nil, true) end
+    if ges and ges.direction == "north" then
+        if self.opts.dismiss_to_back then return self:_close(self.opts.on_back) end
+        return self:_close(nil, true)
+    end
     return false
 end
 function Dialog:onClose()
@@ -613,6 +735,7 @@ function Dialog:onCloseWidget()
     self.pending_action = nil
     self.closed = true
     if live_dialog == self then live_dialog = nil end
+    if self.opts.on_dismiss then self.opts.on_dismiss() end
     DialogTransition.after_close(region, action, "ReaderListDialog")
 end
 
@@ -623,12 +746,18 @@ function M.push(title, items, subtitle)
     end
     return false
 end
-function M.refresh()
-    if live_dialog and not live_dialog.closed then
+function M.refresh(dialog)
+    if live_dialog and (not dialog or dialog==live_dialog) and not live_dialog.closed then
         live_dialog:_rebuild()
         return true
     end
     return false
+end
+function M.set_subtitle(dialog,subtitle,large)
+    if not dialog or dialog~=live_dialog or dialog.closed or #dialog.stack>0 then return false end
+    dialog.opts.subtitle=subtitle
+    if large~=nil then dialog.opts.large_subtitle=large end
+    return M.refresh(dialog)
 end
 function M.close()
     if live_dialog and not live_dialog.closed then live_dialog:_close(nil, true) end
